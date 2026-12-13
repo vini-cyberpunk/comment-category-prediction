@@ -36,10 +36,18 @@ dev = [
     "types-PyYAML>=6.0.12",
 ]
 
+[project.optional-dependencies]
+dl = [
+    "torch>=2.4.0",
+    "transformers>=4.48.0",
+    "sentencepiece>=0.2.0",
+]
+
 [project.scripts]
 ccp-forensics = "comment_category_prediction.forensics_cli:main"
 ccp-train-classical = "comment_category_prediction.classical_cli:main"
 ccp-stack-classical = "comment_category_prediction.stacking_cli:main"
+ccp-train-dl = "comment_category_prediction.dl_cli:main"
 ccp-error-analysis = "comment_category_prediction.error_analysis_cli:main"
 
 [tool.hatch.build.targets.wheel]
@@ -71,6 +79,8 @@ module = [
     "lightgbm.*",
     "catboost.*",
     "xgboost.*",
+    "torch.*",
+    "transformers.*",
 ]
 ignore_missing_imports = true
 

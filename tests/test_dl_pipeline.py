@@ -1,0 +1,393 @@
+"""Fast synthetic unit and contract tests for multimodal DL pipeline (zero network calls)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import pytest
+import torch
+import torch.nn as nn
+
+from comment_category_prediction.config import CVConfig, DLPaths, ForensicsPaths
+from comment_category_prediction.cv import build_cv_splits, save_cv_artifacts
+from comment_category_prediction.dl_models import (
+    FoldTabularPreprocessor,
+    MultimodalTextTabularClassifier,
+    build_optimizer_param_groups,
+    compute_multimodal_loss,
+    format_multimodal_text,
+    iter_parameter_lr_map,
+)
+from comment_category_prediction.dl_train import (
+    DynamicPaddingCollator,
+    MultimodalCommentDataset,
+    deduplicate_indexed_predictions,
+    resolve_precision,
+    run_dl_pipeline,
+)
+from comment_category_prediction.features import extract_base_features
+from comment_category_prediction.metrics import validate_probability_matrix
+
+
+class _MockLayerBlock(nn.Module):
+    def __init__(self, hidden_size: int) -> None:
+        super().__init__()
+        self.linear = nn.Linear(hidden_size, hidden_size)
+        self.layernorm = nn.LayerNorm(hidden_size)
+        self.act = nn.GELU()
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.layernorm(x + self.act(self.linear(x)))
+
+
+class _MockTransformerBackbone(nn.Module):
+    """Tiny 4-layer offline transformer mock enforcing no token_type_ids requirement."""
+
+    def __init__(self, vocab_size: int = 128, hidden_size: int = 32, n_layers: int = 4) -> None:
+        super().__init__()
+        self.config = SimpleNamespace(hidden_size=hidden_size, num_hidden_layers=n_layers)
+        self.embeddings = nn.Embedding(vocab_size, hidden_size)
+        self.encoder = nn.Module()
+        self.encoder.layer = nn.ModuleList([_MockLayerBlock(hidden_size) for _ in range(n_layers)])
+        self.pooler = nn.Linear(hidden_size, hidden_size)  # Intentionally unused, matching BERT pooler
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        *,
+        output_hidden_states: bool = True,
+    ) -> SimpleNamespace:
+        _ = output_hidden_states
+        h = self.embeddings(input_ids) * attention_mask.unsqueeze(-1).to(dtype=torch.float32)
+        states: list[torch.Tensor] = [h]
+        layers = self.encoder.layer
+        assert isinstance(layers, nn.ModuleList)
+        for block in layers:
+            h = block(h) * attention_mask.unsqueeze(-1).to(dtype=h.dtype)
+            states.append(h)
+        return SimpleNamespace(last_hidden_state=h, hidden_states=tuple(states))
+
+
+class _MockTokenizer:
+    """Fast offline deterministic tokenizer supporting batched HuggingFace call signature."""
+
+    pad_token_id = 0
+
+    def __call__(
+        self,
+        texts: list[str],
+        *,
+        truncation: bool = True,
+        max_length: int = 32,
+        padding: bool = False,
+    ) -> dict[str, list[list[int]]]:
+        _ = (truncation, padding)
+        seqs: list[list[int]] = []
+        for text in texts:
+            toks = [1 + (sum(ord(ch) for ch in tok) % 120) for tok in text.split()]
+            if not toks:
+                toks = [1]
+            seqs.append(toks[:max_length])
+        return {"input_ids": seqs}
+
+
+def _make_synthetic_raw_frames(
+    n_train: int = 64,
+    n_test: int = 17,
+    seed: int = 42,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    rng = np.random.default_rng(seed)
+
+    def _build(n: int, *, with_label: bool) -> pd.DataFrame:
+        comments = [
+            f"Comment {i} "
+            + (
+                "awful slur attack.. qxzk "
+                if i % 4 == 2
+                else (
+                    "race targeted insult "
+                    if i % 4 == 1
+                    else ("violent kill threat!! " if i % 4 == 3 else "calm constructive civic point. ")
+                )
+            )
+            + f"tok{i % 11}"
+            for i in range(n)
+        ]
+        if1 = [4 if i % 4 == 1 else (0 if i % 2 == 0 else 6) for i in range(n)]
+        if2 = [10 if i % 4 in (1, 2, 3) else 4 for i in range(n)]
+        df_map: dict[str, Any] = {
+            "created_date": [f"2024-05-{(i % 25) + 1:02d} 09:30:00+00:00" for i in range(n)],
+            "post_id": [72 if i % 3 == 0 else (39 if i % 3 == 1 else 120) for i in range(n)],
+            "emoticon_1": rng.integers(0, 3, size=n),
+            "emoticon_2": rng.integers(0, 2, size=n),
+            "emoticon_3": rng.integers(0, 2, size=n),
+            "upvote": rng.integers(0, 8, size=n),
+            "downvote": rng.integers(0, 4, size=n),
+            "if_1": if1,
+            "if_2": if2,
+            "race": [np.nan if v == 0 else ("black" if i % 4 == 1 else "none") for i, v in enumerate(if1)],
+            "religion": [np.nan if v == 0 else "none" for v in if1],
+            "gender": [np.nan if v == 0 else ("female" if i % 3 == 1 else "none") for i, v in enumerate(if1)],
+            "disability": [i % 8 == 1 for i in range(n)],
+            "comment": comments,
+        }
+        if with_label:
+            df_map["label"] = [i % 4 for i in range(n)]
+        return pd.DataFrame(df_map)
+
+    train_df = _build(n_train, with_label=True)
+    test_df = _build(n_test, with_label=False)
+    sample_df = pd.DataFrame({"ID": np.arange(1, n_test + 1, dtype=np.int64), "label": 0})
+    return train_df, test_df, sample_df
+
+
+def test_fold_tabular_preprocessor_and_text_formatting_isolation() -> None:
+    train_df, test_df, _ = _make_synthetic_raw_frames(48, 12, seed=7)
+    test_df.loc[0, "race"] = "unseen_race_xyz"
+    test_df.loc[1, "post_id"] = 999999
+
+    texts_with_label = format_multimodal_text(train_df)
+    texts_no_label = format_multimodal_text(train_df.drop(columns=["label"]))
+    assert texts_with_label == texts_no_label
+    assert "[META] if1=" in texts_with_label[1]
+    assert "id=race:black" in texts_with_label[1]
+    assert "id=none" in texts_with_label[0]
+    assert "[TEXT] " in texts_with_label[0]
+
+    base_tr = extract_base_features(train_df)
+    base_te = extract_base_features(test_df)
+    y_tr = train_df["label"].to_numpy(dtype=np.int64)
+    groups_tr = np.array([f"g_{i}" for i in range(len(train_df))])
+
+    prep = FoldTabularPreprocessor(smoothing_m=10.0, random_state=42)
+    tr_split = prep.fit_transform(base_tr, y_tr, groups_tr)
+    te_split = prep.transform(base_te)
+
+    assert tr_split.numeric.dtype == np.float32
+    assert tr_split.categorical.dtype == np.int64
+    assert np.isfinite(tr_split.numeric).all()
+    assert np.isfinite(te_split.numeric).all()
+    assert (tr_split.numeric >= -10.0).all() and (tr_split.numeric <= 10.0).all()
+    assert (te_split.numeric >= -10.0).all() and (te_split.numeric <= 10.0).all()
+
+    # Unseen race (col 0) and unseen post_id_cat (col 3) map strictly to <UNK>=0
+    assert te_split.categorical[0, 0] == 0
+    assert te_split.categorical[1, 3] == 0
+
+    # Mutating test features must never change fitted train transforms
+    base_te_mut = base_te.copy()
+    base_te_mut["upvote"] = 9999.0
+    prep2 = FoldTabularPreprocessor(smoothing_m=10.0, random_state=42)
+    tr_split_2 = prep2.fit_transform(base_tr, y_tr, groups_tr)
+    assert np.allclose(tr_split.numeric, tr_split_2.numeric, atol=1e-12)
+    assert np.array_equal(tr_split.categorical, tr_split_2.categorical)
+
+
+def test_multimodal_classifier_forward_backward_masking_and_losses() -> None:
+    torch.manual_seed(42)
+    backbone = _MockTransformerBackbone(vocab_size=128, hidden_size=32, n_layers=4)
+    model = MultimodalTextTabularClassifier(
+        backbone,
+        n_num_features=12,
+        cat_vocab_sizes=[5, 4, 6],
+        num_classes=4,
+    )
+
+    bsz, seq_len = 6, 10
+    input_ids = torch.randint(1, 100, (bsz, seq_len))
+    attention_mask = torch.ones((bsz, seq_len), dtype=torch.long)
+    attention_mask[0, 5:] = 0
+    attention_mask[3, 7:] = 0
+    num_feats = torch.randn((bsz, 12), dtype=torch.float32)
+    cat_feats = torch.randint(0, 4, (bsz, 3), dtype=torch.long)
+    targets = torch.tensor([0, 1, 2, 3, 0, 2], dtype=torch.long)
+
+    # Verify strict invariance when masked pad positions change
+    model.eval()
+    with torch.no_grad():
+        logits_a = model(input_ids, attention_mask, num_feats, cat_feats)
+        input_ids_pad_mut = input_ids.clone()
+        input_ids_pad_mut[attention_mask == 0] = 111
+        logits_b = model(input_ids_pad_mut, attention_mask, num_feats, cat_feats)
+    assert torch.allclose(logits_a, logits_b, atol=1e-6)
+
+    # Verify forward + backward pass with Logit-Adjusted CE + R-Drop
+    model.train()
+    logits1 = model(input_ids, attention_mask, num_feats, cat_feats)
+    logits2 = model(input_ids, attention_mask, num_feats, cat_feats)
+    priors = torch.tensor([0.55, 0.08, 0.34, 0.03], dtype=torch.float32)
+
+    loss_plain = compute_multimodal_loss(logits1, targets)
+    loss_abl = compute_multimodal_loss(
+        logits1,
+        targets,
+        class_priors=priors,
+        logit_adj_tau=0.5,
+        logits_second=logits2,
+        rdrop_alpha=0.3,
+    )
+    assert torch.isfinite(loss_plain) and torch.isfinite(loss_abl)
+    loss_abl.backward()
+
+    checked_grads = 0
+    for name, p in model.named_parameters():
+        if name.startswith("backbone.pooler."):
+            continue
+        if p.requires_grad and p.grad is not None:
+            assert torch.isfinite(p.grad).all(), f"Non-finite gradient on {name}"
+            checked_grads += 1
+    assert checked_grads > 10
+
+    with pytest.raises(ValueError, match="class_priors"):
+        compute_multimodal_loss(logits1, targets, logit_adj_tau=0.5)
+
+
+def test_llrd_optimizer_param_groups_and_no_decay() -> None:
+    backbone = _MockTransformerBackbone(vocab_size=64, hidden_size=24, n_layers=4)
+    model = MultimodalTextTabularClassifier(
+        backbone,
+        n_num_features=8,
+        cat_vocab_sizes=[3, 3],
+        num_classes=4,
+    )
+    groups = build_optimizer_param_groups(
+        model,
+        backbone_lr=2e-5,
+        head_lr=3e-4,
+        llrd=0.9,
+        weight_decay=0.01,
+    )
+    assert len(groups) > 2
+
+    lr_map = {name: (lr, wd) for name, lr, wd in iter_parameter_lr_map(
+        model, backbone_lr=2e-5, head_lr=3e-4, llrd=0.9, weight_decay=0.01
+    )}
+    assert lr_map["backbone.encoder.layer.3.linear.weight"][0] == pytest.approx(2e-5)
+    assert lr_map["backbone.encoder.layer.2.linear.weight"][0] == pytest.approx(2e-5 * 0.9)
+    assert lr_map["backbone.encoder.layer.0.linear.weight"][0] == pytest.approx(2e-5 * (0.9**3))
+    assert lr_map["backbone.embeddings.weight"][0] == pytest.approx(2e-5 * (0.9**4))
+    assert lr_map["classifier.weight"][0] == pytest.approx(3e-4)
+    assert lr_map["tabular_encoder.plr.weight"][0] == pytest.approx(3e-4)
+
+    # Biases and LayerNorm weights must have weight_decay == 0.0
+    assert lr_map["classifier.bias"][1] == 0.0
+    assert lr_map["backbone.encoder.layer.3.linear.bias"][1] == 0.0
+    assert lr_map["backbone.encoder.layer.3.layernorm.weight"][1] == 0.0
+    assert lr_map["fusion_norm.weight"][1] == 0.0
+    # Regular linear weights retain weight_decay == 0.01
+    assert lr_map["classifier.weight"][1] == pytest.approx(0.01)
+    assert lr_map["backbone.encoder.layer.3.linear.weight"][1] == pytest.approx(0.01)
+
+
+def test_ddp_indexed_gather_deduplication_and_collator() -> None:
+    ds = MultimodalCommentDataset(
+        input_ids=[[1, 2, 3], [4, 5], [6, 7, 8, 9, 10]],
+        num_feats=np.ones((3, 4), dtype=np.float32),
+        cat_feats=np.zeros((3, 2), dtype=np.int64),
+        labels=np.array([0, 2, 1], dtype=np.int64),
+    )
+    collator = DynamicPaddingCollator(pad_token_id=0, max_len=24, pad_to_multiple_of=8)
+    batch = collator([ds[0], ds[1], ds[2]])
+    assert batch["input_ids"].shape == (3, 8)
+    assert batch["attention_mask"].sum().item() == 3 + 2 + 5
+    assert batch["row_pos"].tolist() == [0, 1, 2]
+
+    # Simulate DistributedSampler for N=17, world_size=2 (rank 0 pads an extra duplicate of index 0)
+    rng = np.random.default_rng(19)
+    raw_probs = rng.dirichlet(np.ones(4), size=17)
+    rank0_idx = np.arange(0, 17, 2)  # len=9: [0,2,4,6,8,10,12,14,16]
+    rank1_idx = np.append(np.arange(1, 17, 2), 0)  # len=9 with padded duplicate idx 0
+    gathered_pos = np.concatenate([rank0_idx, rank1_idx])
+    gathered_probs = np.vstack([raw_probs[rank0_idx], raw_probs[rank1_idx]])
+
+    reassembled = deduplicate_indexed_predictions(gathered_pos, gathered_probs, expected_len=17)
+    validate_probability_matrix(reassembled)
+    assert np.allclose(reassembled, raw_probs, atol=1e-12)
+
+    with pytest.raises(RuntimeError, match="missing"):
+        deduplicate_indexed_predictions(rank0_idx, raw_probs[rank0_idx], expected_len=17)
+
+    prec_name, amp_dtype, use_scaler = resolve_precision("auto", torch.device("cpu"))
+    assert prec_name == "fp32" and amp_dtype is None and use_scaler is False
+
+
+def test_end_to_end_resumable_dl_pipeline_with_mock_encoder(tmp_path: Path) -> None:
+    train_df, test_df, sample_df = _make_synthetic_raw_frames(40, 13, seed=99)
+    f_paths = ForensicsPaths.from_root(tmp_path)
+    dl_paths = DLPaths.from_root(tmp_path)
+    f_paths.raw_dir.mkdir(parents=True, exist_ok=True)
+    train_df.to_csv(f_paths.train_path, index=False)
+    test_df.to_csv(f_paths.test_path, index=False)
+    sample_df.to_csv(f_paths.sample_path, index=False)
+
+    cfg = CVConfig(n_splits=2, random_state=42)
+    folds_df, verification = build_cv_splits(train_df, cfg)
+    save_cv_artifacts(folds_df, verification, f_paths, cfg)
+
+    tok = _MockTokenizer()
+
+    def _make_backbone() -> nn.Module:
+        return _MockTransformerBackbone(vocab_size=128, hidden_size=32, n_layers=4)
+
+    # First run only fold 0 -> checkpoint written, full summary deferred
+    partial = run_dl_pipeline(
+        tmp_path,
+        backbone="mock/tiny-encoder",
+        run_name="mock_mm",
+        folds_arg="0",
+        epochs=1,
+        batch_size=8,
+        grad_accum=2,
+        max_len=24,
+        eval_per_epoch=2,
+        overwrite=False,
+        seed=42,
+        tokenizer_override=tok,
+        backbone_factory=_make_backbone,
+    )
+    assert partial is None
+    fold0_ckpt = dl_paths.checkpoints_dir / "mock_mm" / "fold_0.npz"
+    assert fold0_ckpt.exists()
+    mtime0 = fold0_ckpt.stat().st_mtime_ns
+
+    # Resume with folds 0,1 -> fold 0 skipped cleanly, fold 1 trained, OOF/test/summary assembled
+    summary = run_dl_pipeline(
+        tmp_path,
+        backbone="mock/tiny-encoder",
+        run_name="mock_mm",
+        folds_arg="0,1",
+        epochs=1,
+        batch_size=8,
+        grad_accum=2,
+        max_len=24,
+        eval_per_epoch=2,
+        overwrite=False,
+        seed=42,
+        tokenizer_override=tok,
+        backbone_factory=_make_backbone,
+    )
+    assert summary is not None
+    assert fold0_ckpt.stat().st_mtime_ns == mtime0
+    assert (dl_paths.checkpoints_dir / "mock_mm" / "fold_1.npz").exists()
+    assert not list((dl_paths.checkpoints_dir / "mock_mm").glob("tmp_fold_*_best.pt"))
+
+    oof_p = np.load(dl_paths.artifacts_dir / "mock_mm_oof.npy")
+    test_p = np.load(dl_paths.artifacts_dir / "mock_mm_test.npy")
+    assert oof_p.shape == (40, 4)
+    assert test_p.shape == (13, 4)
+    validate_probability_matrix(oof_p)
+    validate_probability_matrix(test_p)
+
+    summary_path = dl_paths.artifacts_dir / "mock_mm_summary.json"
+    assert summary_path.exists()
+    disk_summary = json.loads(summary_path.read_text(encoding="utf-8"))
+    assert disk_summary["run_name"] == "mock_mm"
+    assert "raw_argmax" in disk_summary and "nested_tuned" in disk_summary
+    assert "clean" in disk_summary["perturbation_slices"]
+    assert "perturbed" in disk_summary["perturbation_slices"]

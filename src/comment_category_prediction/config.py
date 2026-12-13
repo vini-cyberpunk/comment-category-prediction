@@ -147,3 +147,34 @@ class ClassicalPaths:
             stack_test_path=artifacts_dir / "classical_stack_test.npy",
             stack_summary_path=artifacts_dir / "classical_stack_summary.json",
         )
+
+
+@dataclass(frozen=True)
+class DLPaths:
+    """Resolved workspace paths for deep learning checkpoints, OOF/test arrays, and summaries."""
+
+    root: Path
+    train_path: Path
+    test_path: Path
+    sample_path: Path
+    folds_path: Path
+    manifest_path: Path
+    artifacts_dir: Path
+    checkpoints_dir: Path
+
+    @classmethod
+    def from_root(cls, root: Path | str | None = None) -> DLPaths:
+        """Construct deep learning modeling paths relative to repository root."""
+        base = Path(root).resolve() if root is not None else Path.cwd().resolve()
+        fp = ForensicsPaths.from_root(base)
+        artifacts_dir = base / "artifacts" / "dl"
+        return cls(
+            root=base,
+            train_path=fp.train_path,
+            test_path=fp.test_path,
+            sample_path=fp.sample_path,
+            folds_path=fp.folds_path,
+            manifest_path=fp.manifest_path,
+            artifacts_dir=artifacts_dir,
+            checkpoints_dir=artifacts_dir / "checkpoints",
+        )
