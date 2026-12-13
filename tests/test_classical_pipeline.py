@@ -246,7 +246,7 @@ def test_compat_portability_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
     # Simulate older sklearn LogisticRegression signature with C instead of alpha
     captured_lr: dict[str, Any] = {}
 
-    class _LegacyLR:
+    class _PriorLR:
         def __init__(
             self,
             *,
@@ -260,7 +260,7 @@ def test_compat_portability_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
             captured_lr["C"] = C
             captured_lr["max_iter"] = max_iter
 
-    monkeypatch.setattr("comment_category_prediction.compat.LogisticRegression", _LegacyLR)
+    monkeypatch.setattr("comment_category_prediction.compat.LogisticRegression", _PriorLR)
     make_logistic_regression(alpha=0.5, max_iter=120)
     assert captured_lr["C"] == pytest.approx(2.0)
     assert captured_lr["max_iter"] == 120
@@ -268,19 +268,19 @@ def test_compat_portability_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
     # Simulate older LightGBM .fit signature with eval_set instead of eval_X/eval_y
     captured_lgbm: dict[str, Any] = {}
 
-    class _LegacyLGBM:
+    class _PriorLGBM:
         def fit(
             self,
             X: Any,  # noqa: N803
             y: Any,
             eval_set: Any = None,
             callbacks: Any = None,
-        ) -> _LegacyLGBM:
+        ) -> _PriorLGBM:
             captured_lgbm["eval_set"] = eval_set
             captured_lgbm["callbacks"] = callbacks
             return self
 
-    dummy_model: Any = _LegacyLGBM()
+    dummy_model: Any = _PriorLGBM()
     fit_lgbm_early_stopping(dummy_model, "xtr", "ytr", "xva", "yva", early_stopping_rounds=15)
     assert captured_lgbm["eval_set"] == [("xva", "yva")]
     assert len(captured_lgbm["callbacks"]) == 1
@@ -288,7 +288,7 @@ def test_compat_portability_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
     # Simulate older CalibratedClassifierCV with base_estimator instead of estimator
     captured_cal: dict[str, Any] = {}
 
-    class _LegacyCal:
+    class _PriorCal:
         def __init__(
             self,
             base_estimator: Any = None,
@@ -301,7 +301,7 @@ def test_compat_portability_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
             captured_cal["method"] = method
             captured_cal["cv"] = cv
 
-    monkeypatch.setattr("comment_category_prediction.compat.CalibratedClassifierCV", _LegacyCal)
+    monkeypatch.setattr("comment_category_prediction.compat.CalibratedClassifierCV", _PriorCal)
     make_calibrated_classifier("dummy_svc", method="sigmoid", cv=3)
     assert captured_cal["base_estimator"] == "dummy_svc"
     assert captured_cal["method"] == "sigmoid"

@@ -2,9 +2,9 @@
 
 - **Status:** Accepted
 - **Date:** 2026-12-13
-- **Scope:** Stage 1 Data Forensics, Cross-Validation Contract, and Downstream Modeling Rules (Stages 2-4)
+- **Scope:** Data Forensics, Cross-Validation Contract, and Downstream Modeling Rules
 - **Artifacts:**
-  - `artifacts/stage1/forensics_summary.json`
+  - `artifacts/forensics/forensics_summary.json`
   - `data/processed/train_folds.parquet`
   - `configs/cv_manifest.json`
   - `notebooks/01_data_forensics_and_eda.ipynb`
@@ -13,7 +13,7 @@
 
 ## 1. Context
 
-The legacy workflow (`notebooks/archive/23f3002456-notebook-t12026.ipynb`) evaluated models on a single 80/20 random `train_test_split`, dropped `post_id` and `created_date`, collapsed `if_1` and `if_2` into coarse manual bins, and relied on unverified assumptions about missingness and duplicate comments. Before introducing tabular/linear baselines (Stage 2), Transformers (Stage 3), or ensembling and calibration (Stage 4), we require a verified forensic audit of `data/raw/` (`train.csv`, `test.csv`, `Sample.csv`) and an immutable 5-fold cross-validation contract.
+The archived baseline workflow (`notebooks/archive/23f3002456-notebook-t12026.ipynb`) evaluated models on a single 80/20 random `train_test_split`, dropped `post_id` and `created_date`, collapsed `if_1` and `if_2` into coarse manual bins, and relied on unverified assumptions about missingness and duplicate comments. Before introducing classical tabular/linear baselines, Deep Learning Transformers, or ensembling and calibration, we require a verified forensic audit of `data/raw/` (`train.csv`, `test.csv`, `Sample.csv`) and an immutable 5-fold cross-validation contract.
 
 ---
 
@@ -58,7 +58,7 @@ All statistics below were measured directly by `comment_category_prediction.cli`
   - `20 <= if_2 <= 49` (0.13%): 46.54% Class 0, 52.69% Class 2.
   - `50 <= if_2 <= 499` (1.85%): 4.08% Class 0, 13.81% Class 1, 75.22% Class 2, 6.89% Class 3.
   - `if_2 >= 500` (0.007%): 100.00% Class 0.
-- The legacy coarse binning (`if2_binned`: `<=8`, `9..500`, `>500`) merged `if_2 == 4` with `5..8`, and merged `if_2 == 9` (87.9% Class 0) with `if_2 == 10` (6.8% Class 0), sacrificing 0.014099 nats of mutual information on `if_2` alone (`0.492401` raw vs `0.478302` binned) and 0.015034 nats on the `(if_1, if_2)` joint state (`0.544111` raw vs `0.529077` binned).
+- The archived coarse binning (`if2_binned`: `<=8`, `9..500`, `>500`) merged `if_2 == 4` with `5..8`, and merged `if_2 == 9` (87.9% Class 0) with `if_2 == 10` (6.8% Class 0), sacrificing 0.014099 nats of mutual information on `if_2` alone (`0.492401` raw vs `0.478302` binned) and 0.015034 nats on the `(if_1, if_2)` joint state (`0.544111` raw vs `0.529077` binned).
 - `post_id` carries real predictive signal (`MI = 0.007609` nats, Cramér's V = 0.07022, `p = 0.0`): for example, `post_id=71` has 13.40% Class 1 and 22.89% Class 2, whereas `post_id=123` has 8.50% Class 1 and 41.90% Class 2.
 
 ### 2.6 Text Lengths and Synthetic Perturbations
@@ -89,10 +89,10 @@ We lock **5-fold `StratifiedGroupKFold`** (`random_state=42`, `stratify_target=l
 
 ---
 
-## 4. Downstream Leakage and Modeling Rules (Stages 2-4)
+## 4. Downstream Leakage and Modeling Rules
 
-1. **Immutable CV Contract:** All Stage 2, 3, and 4 experiments must evaluate OOF **Macro F1** against `data/processed/train_folds.parquet` and verify the SHA-256 checksum in `configs/cv_manifest.json`.
+1. **Immutable CV Contract:** All Classical ML, Deep Learning, and Ensembling experiments must evaluate OOF **Macro F1** against `data/processed/train_folds.parquet` and verify the SHA-256 checksum in `configs/cv_manifest.json`.
 2. **Strict In-Fold Fitting:** TF-IDF/SVD vectorizers, scalers, encoders, frequency tables, SMOTE/resampling (if tested), threshold optimizers, and stacking/blending weights must be fit strictly on each fold's training indices (`fold != k`) and applied to `fold == k`. Never compute corpus-wide statistics across `train + test` or full `train`.
 3. **Out-of-Fold `post_id` Encoding:** `post_id` must be retained as a feature, with any target encoding or smoothed Bayesian class-prior encoding computed strictly out-of-fold inside each CV training split.
-4. **Preserve Discrete `if_1`/`if_2` and Structural Missingness:** Retain raw `if_1`, `if_2`, `(if_1, if_2)` joint indicators / regime indicators (separating `if_2 == 4`, `5..8`, `9`, `10`, `11..49`, `50..499`, `>=500`), and explicit `<MISSING>` levels (aligned with `if_1 == 0`) rather than coarse legacy binning.
-5. **Perturbation-Aware Text Modeling:** Because ~41.7% of comments across both `train` and `test` contain synthetic typos/random token insertions, downstream text models should combine word-level features with character n-grams (Stage 2) and raw cased/punctuated subword inputs (Stage 3, `max_len=256` minimum, `384` if memory/compute allows) without aggressive spell-stripping that drops signal.
+4. **Preserve Discrete `if_1`/`if_2` and Structural Missingness:** Retain raw `if_1`, `if_2`, `(if_1, if_2)` joint indicators / regime indicators (separating `if_2 == 4`, `5..8`, `9`, `10`, `11..49`, `50..499`, `>=500`), and explicit `<MISSING>` levels (aligned with `if_1 == 0`) rather than coarse manual binning.
+5. **Perturbation-Aware Text Modeling:** Because ~41.7% of comments across both `train` and `test` contain synthetic typos/random token insertions, downstream text models should combine word-level features with character n-grams (Classical Tier) and raw cased/punctuated subword inputs (Deep Learning Tier, `max_len=256` minimum, `384` if memory/compute allows) without aggressive spell-stripping that drops signal.
