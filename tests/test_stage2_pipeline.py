@@ -1,0 +1,306 @@
+"""Fast unit tests for Stage 2 feature parity, fold isolation, calibration, and models."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from comment_category_prediction.config import Stage2Paths
+from comment_category_prediction.features import (
+    BASE_CATEGORICAL_COLUMNS,
+    BASE_NUMERIC_COLUMNS,
+    SmoothedOOFTargetEncoder,
+    extract_base_features,
+)
+from comment_category_prediction.legacy import prepare_legacy_frame, train_legacy_fold
+from comment_category_prediction.metrics import (
+    evaluate_multiclass,
+    nested_oof_multiplier_tuning,
+    validate_probability_matrix,
+)
+from comment_category_prediction.stage2_cli import (
+    _parse_folds_arg,
+    _parse_models_arg,
+    _save_fold_checkpoint,
+    assemble_completed_model,
+)
+from comment_category_prediction.stage2_models import (
+    benchmark_single_comment_latency,
+    build_gbdt_text_features_fold,
+    train_catboost_fold,
+    train_lightgbm_fold,
+    train_sparse_linear_fold,
+)
+
+
+def _make_synthetic_dataset(n: int = 80, seed: int = 42) -> tuple[pd.DataFrame, np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    comments = [
+        f"Comment {i}: "
+        + (
+            "you are awful.. qxzk " if i % 4 == 2
+            else ("hate group attack against race " if i % 4 == 1
+                  else ("kill threat violent attack!! " if i % 4 == 3
+                        else "pleasant constructive civic point. "))
+        )
+        + f"extra token {i % 7}"
+        for i in range(n)
+    ]
+    if1_vals = [4 if i % 4 == 1 else (0 if i % 2 == 0 else 6) for i in range(n)]
+    if2_vals = [10 if i % 4 in (1, 2, 3) else 4 for i in range(n)]
+    races = [np.nan if v == 0 else ("black" if i % 4 == 1 else "none") for i, v in enumerate(if1_vals)]
+    rels = [np.nan if v == 0 else ("muslim" if i % 8 == 1 else "none") for i, v in enumerate(if1_vals)]
+    gens = [np.nan if v == 0 else ("female" if i % 6 == 1 else "none") for i, v in enumerate(if1_vals)]
+
+    df = pd.DataFrame(
+        {
+            "created_date": [f"2024-03-{(i % 25) + 1:02d} 10:15:00+00:00" for i in range(n)],
+            "post_id": [72 if i % 3 == 0 else (39 if i % 3 == 1 else 120) for i in range(n)],
+            "emoticon_1": rng.integers(0, 3, size=n),
+            "emoticon_2": rng.integers(0, 2, size=n),
+            "emoticon_3": rng.integers(0, 2, size=n),
+            "upvote": rng.integers(0, 10, size=n),
+            "downvote": rng.integers(0, 5, size=n),
+            "if_1": if1_vals,
+            "if_2": if2_vals,
+            "race": races,
+            "religion": rels,
+            "gender": gens,
+            "disability": [i % 10 == 1 for i in range(n)],
+            "comment": comments,
+            "label": [i % 4 for i in range(n)],
+        }
+    )
+    folds = np.array([i % 5 for i in range(n)], dtype=np.int64)
+    groups = np.array([f"grp_{i}" for i in range(n)])
+    return df, folds, groups
+
+
+def test_extract_base_features_parity_and_bug_fixes() -> None:
+    df, _, _ = _make_synthetic_dataset(12)
+    df.loc[0, "comment"] = "First sentence! Second sentence? Third.. xzqp"
+    df.loc[1, "if_2"] = 9
+    df.loc[2, "if_2"] = 510
+
+    batch = extract_base_features(df)
+    for col in (*BASE_NUMERIC_COLUMNS, *BASE_CATEGORICAL_COLUMNS, "comment_raw"):
+        assert col in batch.columns
+
+    # Exact parity between batch feature extraction and single-row serving inference
+    for i in range(len(df)):
+        single = extract_base_features(df.iloc[[i]])
+        for col in BASE_NUMERIC_COLUMNS:
+            assert float(single.loc[df.index[i], col]) == pytest.approx(
+                float(batch.loc[df.index[i], col]), abs=1e-12
+            )
+        for col in (*BASE_CATEGORICAL_COLUMNS, "comment_raw"):
+            assert single.loc[df.index[i], col] == batch.loc[df.index[i], col]
+
+    # Verify legacy sentence_count_log bug is fixed
+    assert batch.loc[0, "sentence_count"] == 3.0
+    assert batch.loc[0, "sentence_count_log1p"] == pytest.approx(np.log1p(3.0))
+    assert batch.loc[0, "double_dot_count"] == 1.0
+    assert batch.loc[0, "vowelless_2_6_count"] == 1.0
+    assert batch.loc[1, "if2_eq_9"] == 1.0
+    assert batch.loc[2, "if2_ge_500"] == 1.0
+    assert batch.loc[0, "race"] == "<MISSING>"
+
+
+def test_fold_safe_target_encoder_and_text_isolation() -> None:
+    df, folds, groups = _make_synthetic_dataset(60, seed=11)
+    test_df, _, _ = _make_synthetic_dataset(15, seed=99)
+
+    base_all = extract_base_features(df)
+    base_test = extract_base_features(test_df)
+
+    tr_mask = folds != 0
+    va_mask = folds == 0
+
+    b_tr = base_all.loc[tr_mask].copy()
+    b_va_a = base_all.loc[va_mask].copy()
+    y_tr = df.loc[tr_mask, "label"].to_numpy(dtype=np.int64)
+    g_tr = groups[tr_mask]
+
+    # Run fold encoders & text pipelines once
+    te_a = SmoothedOOFTargetEncoder(smoothing_m=10.0, random_state=42)
+    te_tr_a = te_a.fit_transform(b_tr, y_tr, g_tr)
+    te_test_a = te_a.transform(base_test)
+
+    txt_a = build_gbdt_text_features_fold(
+        b_tr["comment_raw"], b_va_a["comment_raw"], base_test["comment_raw"], y_tr, g_tr, seed=42
+    )
+    _, te_prob_a, _, _ = train_sparse_linear_fold(
+        b_tr, b_va_a, base_test, y_tr, g_tr, include_char_ngrams=True, seed=42
+    )
+
+    # Mutate validation rows and targets heavily
+    b_va_mut = b_va_a.copy()
+    b_va_mut["comment_raw"] = "COMPLETELY MUTATED VALIDATION TEXT xyz"
+    b_va_mut["post_id_cat"] = "999999"
+
+    te_b = SmoothedOOFTargetEncoder(smoothing_m=10.0, random_state=42)
+    te_tr_b = te_b.fit_transform(b_tr, y_tr, g_tr)
+    te_test_b = te_b.transform(base_test)
+
+    txt_b = build_gbdt_text_features_fold(
+        b_tr["comment_raw"], b_va_mut["comment_raw"], base_test["comment_raw"], y_tr, g_tr, seed=42
+    )
+    _, te_prob_b, _, _ = train_sparse_linear_fold(
+        b_tr, b_va_mut, base_test, y_tr, g_tr, include_char_ngrams=True, seed=42
+    )
+
+    assert te_tr_a.equals(te_tr_b)
+    assert te_test_a.equals(te_test_b)
+    assert txt_a.train_feats.equals(txt_b.train_feats)
+    assert txt_a.test_feats.equals(txt_b.test_feats)
+    assert np.allclose(te_prob_a, te_prob_b, atol=1e-12)
+
+
+def test_nested_oof_multiplier_leak_freedom_and_simplex() -> None:
+    rng = np.random.default_rng(7)
+    n = 300
+    y = np.array(([0] * 170) + ([2] * 90) + ([1] * 25) + ([3] * 15), dtype=np.int64)
+    rng.shuffle(y)
+    folds = np.array([i % 5 for i in range(n)], dtype=np.int64)
+
+    logits = rng.normal(0.0, 0.4, size=(n, 4))
+    for i, lbl in enumerate(y):
+        logits[i, lbl] += 1.8
+    exp_l = np.exp(logits - logits.max(axis=1, keepdims=True))
+    probs = exp_l / exp_l.sum(axis=1, keepdims=True)
+
+    res_orig = nested_oof_multiplier_tuning(y, probs, folds, test_probs=probs[:20], seed=42)
+    validate_probability_matrix(res_orig["tuned_oof_probs"])
+    validate_probability_matrix(res_orig["tuned_test_probs"])
+
+    # Mutate all labels inside held-out fold 4; multipliers for fold 4 must remain identical
+    y_mut = y.copy()
+    y_mut[folds == 4] = 0
+    res_mut = nested_oof_multiplier_tuning(y_mut, probs, folds, seed=42)
+    assert res_orig["fold_multipliers"]["4"] == res_mut["fold_multipliers"]["4"]
+
+
+def test_probability_simplex_validation_errors() -> None:
+    y = np.array([0, 1, 2, 3], dtype=np.int64)
+    good = np.eye(4, dtype=np.float64) * 0.7 + 0.075
+    metrics = evaluate_multiclass(y, good)
+    assert metrics["macro_f1"] == pytest.approx(1.0)
+
+    with pytest.raises(ValueError, match="NaN or Inf"):
+        bad = good.copy()
+        bad[0, 0] = np.nan
+        validate_probability_matrix(bad)
+
+    with pytest.raises(ValueError, match=r"sum to 1\.0"):
+        bad_sum = good * 1.5
+        validate_probability_matrix(bad_sum)
+
+    with pytest.raises(ValueError, match="negative"):
+        bad_neg = good.copy()
+        bad_neg[0, 0] = -0.2
+        bad_neg[0, 1] += 0.2
+        validate_probability_matrix(bad_neg)
+
+
+def test_stage2_trainers_and_latency_on_tiny_synthetic_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    train_df, folds, groups = _make_synthetic_dataset(80, seed=123)
+    test_df, _, _ = _make_synthetic_dataset(20, seed=321)
+    test_df = test_df.drop(columns=["label"])
+
+    tr_mask = folds != 0
+    va_mask = folds == 0
+    y_tr = train_df.loc[tr_mask, "label"].to_numpy(dtype=np.int64)
+    y_va = train_df.loc[va_mask, "label"].to_numpy(dtype=np.int64)
+    g_tr = groups[tr_mask]
+
+    base_tr_all = extract_base_features(train_df)
+    base_te_all = extract_base_features(test_df)
+    b_tr = base_tr_all.loc[tr_mask]
+    b_va = base_tr_all.loc[va_mask]
+
+    # Legacy fold
+    leg_tr = prepare_legacy_frame(train_df)
+    leg_te = prepare_legacy_frame(test_df)
+    leg_out = train_legacy_fold(
+        leg_tr,
+        leg_te,
+        tr_mask,
+        va_mask,
+        y_tr,
+        max_features_lgbm=100,
+        n_estimators_lgbm=10,
+    )
+    for va_p, te_p in leg_out.values():
+        validate_probability_matrix(va_p)
+        validate_probability_matrix(te_p)
+
+    # Sparse linear + single-comment CPU latency check
+    vp_lin, tp_lin, bundle, _ = train_sparse_linear_fold(b_tr, b_va, base_te_all, y_tr, g_tr)
+    validate_probability_matrix(vp_lin)
+    validate_probability_matrix(tp_lin)
+    latency = benchmark_single_comment_latency(bundle, test_df, n_warmup=2, n_trials=5)
+    assert latency["p50_ms"] > 0.0
+    assert latency["p95_ms"] >= latency["p50_ms"]
+
+    # GBDT independent text features + LightGBM + CatBoost
+    txt_feats = build_gbdt_text_features_fold(
+        b_tr["comment_raw"], b_va["comment_raw"], base_te_all["comment_raw"], y_tr, g_tr
+    )
+    vp_lgb, tp_lgb, imps_lgb, _ = train_lightgbm_fold(
+        b_tr, b_va, base_te_all, y_tr, y_va, g_tr, txt_feats, n_estimators=20, early_stopping_rounds=5
+    )
+    validate_probability_matrix(vp_lgb)
+    validate_probability_matrix(tp_lgb)
+    assert len(imps_lgb) > 0
+
+    vp_cb, tp_cb, imps_cb, _ = train_catboost_fold(
+        b_tr, b_va, base_te_all, y_tr, y_va, g_tr, txt_feats, iterations=15, early_stopping_rounds=5
+    )
+    validate_probability_matrix(vp_cb)
+    validate_probability_matrix(tp_cb)
+    assert len(imps_cb) > 0
+    assert not (tmp_path / "catboost_info").exists()
+
+
+def test_stage2_cli_parsers_and_resumable_assembly(tmp_path: Path) -> None:
+    assert _parse_models_arg("all") == ["legacy", "linear_word", "linear", "lgbm", "catboost"]
+    assert _parse_models_arg("catboost,linear") == ["linear", "catboost"]
+    assert _parse_folds_arg("2,0,4", n_splits=5) == [0, 2, 4]
+    with pytest.raises(ValueError, match="Unknown model"):
+        _parse_models_arg("invalid_model")
+    with pytest.raises(ValueError, match="Invalid fold"):
+        _parse_folds_arg("5", n_splits=5)
+
+    paths = Stage2Paths.from_root(tmp_path)
+    n_train, n_test, n_splits = 25, 10, 5
+    y = np.array([i % 4 for i in range(n_train)], dtype=np.int64)
+    folds = np.array([i % n_splits for i in range(n_train)], dtype=np.int64)
+    perturbed = np.array([i % 3 == 0 for i in range(n_train)], dtype=bool)
+
+    # Incomplete folds return None cleanly
+    ckpt0 = paths.checkpoints_dir / "sparse_linear" / "fold_0.npz"
+    p_val = np.full((5, 4), 0.25, dtype=np.float64)
+    p_te = np.full((n_test, 4), 0.25, dtype=np.float64)
+    _save_fold_checkpoint(ckpt0, np.flatnonzero(folds == 0), p_val, p_te, {"fold": 0})
+    assert assemble_completed_model(paths, "sparse_linear", y, folds, n_splits, n_test, perturbed) is None
+
+    # Complete remaining folds and assemble
+    for k in range(1, n_splits):
+        ckpt_k = paths.checkpoints_dir / "sparse_linear" / f"fold_{k}.npz"
+        idx_k = np.flatnonzero(folds == k)
+        probs_k = np.full((len(idx_k), 4), 0.1, dtype=np.float64)
+        for row_i, lbl in enumerate(y[idx_k]):
+            probs_k[row_i, lbl] = 0.7
+        _save_fold_checkpoint(ckpt_k, idx_k, probs_k, p_te, {"fold": k})
+
+    res = assemble_completed_model(paths, "sparse_linear", y, folds, n_splits, n_test, perturbed)
+    assert res is not None
+    assert (paths.artifacts_dir / "sparse_linear_oof.npy").exists()
+    assert (paths.artifacts_dir / "sparse_linear_test.npy").exists()
+    assert res["raw_argmax"]["macro_f1"] >= 0.0
+    assert "clean" in res["perturbation_slices"]
+    assert "perturbed" in res["perturbation_slices"]
