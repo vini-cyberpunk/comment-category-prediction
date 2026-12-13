@@ -18,7 +18,9 @@ from comment_category_prediction.classical_models import (
     build_gbdt_text_features_fold,
     train_catboost_fold,
     train_lightgbm_fold,
+    train_nbsvm_fold,
     train_sparse_linear_fold,
+    train_xgboost_fold,
 )
 from comment_category_prediction.config import (
     TARGET_COLUMN,
@@ -36,7 +38,15 @@ from comment_category_prediction.metrics import (
 from comment_category_prediction.schema import load_and_validate_raw_data
 from comment_category_prediction.text_utils import compute_file_sha256
 
-ALL_MODEL_GROUPS = ("linear_word", "linear", "lgbm", "catboost")
+ALL_MODEL_GROUPS = (
+    "linear_word",
+    "linear",
+    "nbsvm",
+    "lgbm",
+    "xgb",
+    "catboost",
+    "catboost_text",
+)
 
 
 def _parse_models_arg(raw: str) -> list[str]:
@@ -95,9 +105,9 @@ def _load_or_build_gbdt_text_features(
     overwrite: bool,
     seed: int,
 ) -> GBDTTextFeatures:
-    ckpt = paths.checkpoints_dir / "gbdt_text" / f"fold_{fold_idx}.npz"
+    ckpt = paths.checkpoints_dir / "gbdt_text_v2" / f"fold_{fold_idx}.npz"
     if ckpt.exists() and not overwrite:
-        print(f"[classical] fold={fold_idx} loading cached gbdt_text features", flush=True)
+        print(f"[classical] fold={fold_idx} loading cached gbdt_text_v2 features", flush=True)
         data = np.load(ckpt, allow_pickle=False)
         names = [str(x) for x in data["feature_names"].tolist()]
         return GBDTTextFeatures(
@@ -108,7 +118,7 @@ def _load_or_build_gbdt_text_features(
         )
 
     t0 = time.perf_counter()
-    print(f"[classical] fold={fold_idx} building SVD + inner-CV text features...", flush=True)
+    print(f"[classical] fold={fold_idx} building gbdt_text_v2 (SVD + inner-CV)...", flush=True)
     feats = build_gbdt_text_features_fold(
         base_train["comment_raw"],
         base_val["comment_raw"],
@@ -126,10 +136,32 @@ def _load_or_build_gbdt_text_features(
         feature_names=np.array(feats.feature_names),
     )
     print(
-        f"[classical] fold={fold_idx} gbdt_text built in {time.perf_counter() - t0:.1f}s",
+        f"[classical] fold={fold_idx} gbdt_text_v2 built in {time.perf_counter() - t0:.1f}s",
         flush=True,
     )
     return feats
+
+
+def _save_tree_fold_checkpoint(
+    paths: ClassicalPaths,
+    model_key: str,
+    fold_idx: int,
+    val_idx: NDArray[np.int64],
+    val_probs: NDArray[np.float64],
+    test_probs: NDArray[np.float64],
+    importances: dict[str, float],
+    meta: dict[str, Any],
+) -> None:
+    """Persist tree-model fold predictions with top 25 feature importances and log timing."""
+    meta["top_feature_importances"] = dict(
+        sorted(importances.items(), key=lambda kv: kv[1], reverse=True)[:25]
+    )
+    _save_fold_checkpoint(_fold_ckpt_path(paths, model_key, fold_idx), val_idx, val_probs, test_probs, meta)
+    print(
+        f"[classical] {model_key} fold={fold_idx} done in {meta['fit_seconds']:.1f}s "
+        f"(best_iter={meta['best_iteration']})",
+        flush=True,
+    )
 
 
 def assemble_completed_model(
@@ -338,97 +370,132 @@ def run_classical_pipeline(
             else:
                 print(f"[classical] sparse_linear fold={fold_idx} skipped (cached)", flush=True)
 
-        need_gbdt_text = any(m in selected_groups for m in ("lgbm", "catboost"))
-        if need_gbdt_text:
-            lgb_missing = "lgbm" in selected_groups and (
-                overwrite or not _fold_ckpt_path(paths, "lightgbm", fold_idx).exists()
-            )
-            cb_missing = "catboost" in selected_groups and (
-                overwrite or not _fold_ckpt_path(paths, "catboost", fold_idx).exists()
-            )
-            if lgb_missing or cb_missing:
-                gbdt_txt = _load_or_build_gbdt_text_features(
-                    paths,
+        if "nbsvm" in selected_groups:
+            p_nb = _fold_ckpt_path(paths, "nbsvm", fold_idx)
+            if overwrite or not p_nb.exists():
+                print(f"[classical] nbsvm fold={fold_idx} start...", flush=True)
+                vp, tp, meta = train_nbsvm_fold(
                     b_tr,
                     b_va,
                     base_test_all,
                     y_tr,
                     g_tr,
-                    fold_idx,
-                    overwrite=overwrite,
+                    seed=seed + fold_idx,
+                )
+                _save_fold_checkpoint(p_nb, val_idx, vp, tp, meta)
+                print(
+                    f"[classical] nbsvm fold={fold_idx} done in {meta['fit_seconds']:.1f}s",
+                    flush=True,
+                )
+            else:
+                print(f"[classical] nbsvm fold={fold_idx} skipped (cached)", flush=True)
+
+        lgb_missing = "lgbm" in selected_groups and (
+            overwrite or not _fold_ckpt_path(paths, "lightgbm", fold_idx).exists()
+        )
+        xgb_missing = "xgb" in selected_groups and (
+            overwrite or not _fold_ckpt_path(paths, "xgboost", fold_idx).exists()
+        )
+        cb_missing = "catboost" in selected_groups and (
+            overwrite or not _fold_ckpt_path(paths, "catboost", fold_idx).exists()
+        )
+
+        if lgb_missing or xgb_missing or cb_missing:
+            gbdt_txt = _load_or_build_gbdt_text_features(
+                paths,
+                b_tr,
+                b_va,
+                base_test_all,
+                y_tr,
+                g_tr,
+                fold_idx,
+                overwrite=overwrite,
+                seed=seed,
+            )
+            if lgb_missing:
+                print(f"[classical] lightgbm fold={fold_idx} start...", flush=True)
+                vp, tp, imps, meta = train_lightgbm_fold(
+                    b_tr,
+                    b_va,
+                    base_test_all,
+                    y_tr,
+                    y_va,
+                    g_tr,
+                    gbdt_txt,
+                    fold_idx=fold_idx,
+                    device=device,
                     seed=seed,
                 )
-                if lgb_missing:
-                    print(f"[classical] lightgbm fold={fold_idx} start...", flush=True)
-                    vp, tp, imps, meta = train_lightgbm_fold(
-                        b_tr,
-                        b_va,
-                        base_test_all,
-                        y_tr,
-                        y_va,
-                        g_tr,
-                        gbdt_txt,
-                        fold_idx=fold_idx,
-                        device=device,
-                        seed=seed,
-                    )
-                    top_imps = dict(
-                        sorted(imps.items(), key=lambda kv: kv[1], reverse=True)[:25]
-                    )
-                    meta["top_feature_importances"] = top_imps
-                    _save_fold_checkpoint(
-                        _fold_ckpt_path(paths, "lightgbm", fold_idx),
-                        val_idx,
-                        vp,
-                        tp,
-                        meta,
-                    )
-                    print(
-                        f"[classical] lightgbm fold={fold_idx} done in {meta['fit_seconds']:.1f}s "
-                        f"(best_iter={meta['best_iteration']})",
-                        flush=True,
-                    )
-                elif "lgbm" in selected_groups:
-                    print(f"[classical] lightgbm fold={fold_idx} skipped (cached)", flush=True)
+                _save_tree_fold_checkpoint(paths, "lightgbm", fold_idx, val_idx, vp, tp, imps, meta)
+            elif "lgbm" in selected_groups:
+                print(f"[classical] lightgbm fold={fold_idx} skipped (cached)", flush=True)
 
-                if cb_missing:
-                    print(f"[classical] catboost fold={fold_idx} start...", flush=True)
-                    vp, tp, imps, meta = train_catboost_fold(
-                        b_tr,
-                        b_va,
-                        base_test_all,
-                        y_tr,
-                        y_va,
-                        g_tr,
-                        gbdt_txt,
-                        fold_idx=fold_idx,
-                        device=device,
-                        use_native_text=catboost_native_text,
-                        seed=seed,
-                    )
-                    top_imps = dict(
-                        sorted(imps.items(), key=lambda kv: kv[1], reverse=True)[:25]
-                    )
-                    meta["top_feature_importances"] = top_imps
-                    _save_fold_checkpoint(
-                        _fold_ckpt_path(paths, "catboost", fold_idx),
-                        val_idx,
-                        vp,
-                        tp,
-                        meta,
-                    )
-                    print(
-                        f"[classical] catboost fold={fold_idx} done in {meta['fit_seconds']:.1f}s "
-                        f"(best_iter={meta['best_iteration']})",
-                        flush=True,
-                    )
-                elif "catboost" in selected_groups:
-                    print(f"[classical] catboost fold={fold_idx} skipped (cached)", flush=True)
+            if xgb_missing:
+                print(f"[classical] xgboost fold={fold_idx} start...", flush=True)
+                vp, tp, imps, meta = train_xgboost_fold(
+                    b_tr,
+                    b_va,
+                    base_test_all,
+                    y_tr,
+                    y_va,
+                    g_tr,
+                    gbdt_txt,
+                    fold_idx=fold_idx,
+                    device=device,
+                    seed=seed,
+                )
+                _save_tree_fold_checkpoint(paths, "xgboost", fold_idx, val_idx, vp, tp, imps, meta)
+            elif "xgb" in selected_groups:
+                print(f"[classical] xgboost fold={fold_idx} skipped (cached)", flush=True)
+
+            if cb_missing:
+                print(f"[classical] catboost fold={fold_idx} start...", flush=True)
+                vp, tp, imps, meta = train_catboost_fold(
+                    b_tr,
+                    b_va,
+                    base_test_all,
+                    y_tr,
+                    y_va,
+                    g_tr,
+                    gbdt_txt,
+                    fold_idx=fold_idx,
+                    device=device,
+                    use_native_text=catboost_native_text,
+                    seed=seed,
+                )
+                _save_tree_fold_checkpoint(paths, "catboost", fold_idx, val_idx, vp, tp, imps, meta)
+            elif "catboost" in selected_groups:
+                print(f"[classical] catboost fold={fold_idx} skipped (cached)", flush=True)
+        else:
+            if "lgbm" in selected_groups:
+                print(f"[classical] lightgbm fold={fold_idx} skipped (cached)", flush=True)
+            if "xgb" in selected_groups:
+                print(f"[classical] xgboost fold={fold_idx} skipped (cached)", flush=True)
+            if "catboost" in selected_groups:
+                print(f"[classical] catboost fold={fold_idx} skipped (cached)", flush=True)
+
+        if "catboost_text" in selected_groups:
+            p_cbt = _fold_ckpt_path(paths, "catboost_text", fold_idx)
+            if overwrite or not p_cbt.exists():
+                print(f"[classical] catboost_text fold={fold_idx} start...", flush=True)
+                vp, tp, imps, meta = train_catboost_fold(
+                    b_tr,
+                    b_va,
+                    base_test_all,
+                    y_tr,
+                    y_va,
+                    g_tr,
+                    text_feats=None,
+                    fold_idx=fold_idx,
+                    device=device,
+                    use_native_text=True,
+                    seed=seed,
+                )
+                _save_tree_fold_checkpoint(
+                    paths, "catboost_text", fold_idx, val_idx, vp, tp, imps, meta
+                )
             else:
-                if "lgbm" in selected_groups:
-                    print(f"[classical] lightgbm fold={fold_idx} skipped (cached)", flush=True)
-                if "catboost" in selected_groups:
-                    print(f"[classical] catboost fold={fold_idx} skipped (cached)", flush=True)
+                print(f"[classical] catboost_text fold={fold_idx} skipped (cached)", flush=True)
 
     if base_train_all.empty:
         base_train_all = extract_base_features(train_df)
@@ -449,8 +516,11 @@ def run_classical_pipeline(
     all_keys = (
         "linear_word",
         "sparse_linear",
+        "nbsvm",
         "lightgbm",
+        "xgboost",
         "catboost",
+        "catboost_text",
     )
     for model_key in all_keys:
         assembled = assemble_completed_model(
@@ -495,7 +565,10 @@ def main() -> None:
         "--models",
         type=str,
         default="all",
-        help="Comma-separated model groups: all or subset of linear_word,linear,lgbm,catboost.",
+        help=(
+            "Comma-separated model groups: all or subset of "
+            "linear_word,linear,nbsvm,lgbm,xgb,catboost,catboost_text."
+        ),
     )
     parser.add_argument(
         "--folds",

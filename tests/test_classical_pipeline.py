@@ -17,12 +17,19 @@ from comment_category_prediction.classical_cli import (
 )
 from comment_category_prediction.classical_models import (
     benchmark_single_comment_latency,
+    build_gbdt_interaction_features,
     build_gbdt_text_features_fold,
     train_catboost_fold,
     train_lightgbm_fold,
+    train_nbsvm_fold,
     train_sparse_linear_fold,
+    train_xgboost_fold,
 )
-from comment_category_prediction.compat import fit_lgbm_early_stopping, make_logistic_regression
+from comment_category_prediction.compat import (
+    fit_lgbm_early_stopping,
+    make_calibrated_classifier,
+    make_logistic_regression,
+)
 from comment_category_prediction.config import ClassicalPaths
 from comment_category_prediction.features import (
     BASE_CATEGORICAL_COLUMNS,
@@ -157,6 +164,35 @@ def test_fold_safe_target_encoder_and_text_isolation() -> None:
     assert txt_a.test_feats.equals(txt_b.test_feats)
     assert np.allclose(te_prob_a, te_prob_b, atol=1e-12)
 
+    for expected_col in (
+        "inner_lr_c0",
+        "inner_lr_logodds_c2",
+        "inner_svc_margin_c3",
+        "inner_cnb_word_c1",
+        "inner_cnb_char_c2",
+        "centroid_cos_c0",
+        "svd_0",
+    ):
+        assert expected_col in txt_a.train_feats.columns
+    assert np.isfinite(txt_a.train_feats.to_numpy()).all()
+    assert np.isfinite(txt_a.val_feats.to_numpy()).all()
+    assert np.isfinite(txt_a.test_feats.to_numpy()).all()
+
+    centroid_cols = [f"centroid_cos_c{c}" for c in range(4)]
+    c_vals = txt_a.train_feats[centroid_cols].to_numpy()
+    assert (c_vals >= -1e-6).all() and (c_vals <= 1.0 + 1e-6).all()
+
+    inter_tr = build_gbdt_interaction_features(b_tr, txt_a.train_feats)
+    for col in (
+        "if2_eq_10_x_inner_lr_c0",
+        "if2_eq_10_x_inner_lr_c2",
+        "if2_eq_10_x_word_len_log1p",
+        "inner_lr_entropy",
+        "inner_lr_top1_top2_margin",
+    ):
+        assert col in inter_tr.columns
+    assert np.isfinite(inter_tr.to_numpy()).all()
+
 
 def test_nested_oof_multiplier_leak_freedom_and_simplex() -> None:
     rng = np.random.default_rng(7)
@@ -249,6 +285,28 @@ def test_compat_portability_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
     assert captured_lgbm["eval_set"] == [("xva", "yva")]
     assert len(captured_lgbm["callbacks"]) == 1
 
+    # Simulate older CalibratedClassifierCV with base_estimator instead of estimator
+    captured_cal: dict[str, Any] = {}
+
+    class _LegacyCal:
+        def __init__(
+            self,
+            base_estimator: Any = None,
+            *,
+            method: str = "sigmoid",
+            cv: Any = None,
+            n_jobs: Any = None,
+        ) -> None:
+            captured_cal["base_estimator"] = base_estimator
+            captured_cal["method"] = method
+            captured_cal["cv"] = cv
+
+    monkeypatch.setattr("comment_category_prediction.compat.CalibratedClassifierCV", _LegacyCal)
+    make_calibrated_classifier("dummy_svc", method="sigmoid", cv=3)
+    assert captured_cal["base_estimator"] == "dummy_svc"
+    assert captured_cal["method"] == "sigmoid"
+    assert captured_cal["cv"] == 3
+
 
 def test_classical_trainers_and_latency_on_tiny_synthetic_data(
     tmp_path: Path,
@@ -270,12 +328,19 @@ def test_classical_trainers_and_latency_on_tiny_synthetic_data(
     b_tr = base_tr_all.loc[tr_mask]
     b_va = base_tr_all.loc[va_mask]
 
-    vp_lin, tp_lin, bundle, _ = train_sparse_linear_fold(b_tr, b_va, base_te_all, y_tr, g_tr)
+    vp_lin, tp_lin, bundle, lin_meta = train_sparse_linear_fold(b_tr, b_va, base_te_all, y_tr, g_tr)
     validate_probability_matrix(vp_lin)
     validate_probability_matrix(tp_lin)
+    assert lin_meta["word_ngram_range"] == [1, 3]
+    assert lin_meta["char_ngram_range"] == [3, 5]
     latency = benchmark_single_comment_latency(bundle, test_df, n_warmup=2, n_trials=5)
     assert latency["p50_ms"] > 0.0
     assert latency["p95_ms"] >= latency["p50_ms"]
+
+    vp_nb, tp_nb, nb_meta = train_nbsvm_fold(b_tr, b_va, base_te_all, y_tr, g_tr)
+    validate_probability_matrix(vp_nb)
+    validate_probability_matrix(tp_nb)
+    assert nb_meta["n_features"] > 0
 
     txt_feats = build_gbdt_text_features_fold(
         b_tr["comment_raw"], b_va["comment_raw"], base_te_all["comment_raw"], y_tr, g_tr
@@ -287,17 +352,52 @@ def test_classical_trainers_and_latency_on_tiny_synthetic_data(
     validate_probability_matrix(tp_lgb)
     assert len(imps_lgb) > 0
 
-    vp_cb, tp_cb, imps_cb, _ = train_catboost_fold(
+    vp_xgb, tp_xgb, imps_xgb, xgb_meta = train_xgboost_fold(
+        b_tr, b_va, base_te_all, y_tr, y_va, g_tr, txt_feats, n_estimators=20, early_stopping_rounds=5
+    )
+    validate_probability_matrix(vp_xgb)
+    validate_probability_matrix(tp_xgb)
+    assert len(imps_xgb) > 0
+    assert xgb_meta["n_features"] == len(imps_xgb)
+
+    vp_cb, tp_cb, imps_cb, cb_meta = train_catboost_fold(
         b_tr, b_va, base_te_all, y_tr, y_va, g_tr, txt_feats, iterations=15, early_stopping_rounds=5
     )
     validate_probability_matrix(vp_cb)
     validate_probability_matrix(tp_cb)
     assert len(imps_cb) > 0
+
+    vp_cbt, tp_cbt, imps_cbt, cbt_meta = train_catboost_fold(
+        b_tr,
+        b_va,
+        base_te_all,
+        y_tr,
+        y_va,
+        g_tr,
+        text_feats=None,
+        use_native_text=True,
+        iterations=15,
+        early_stopping_rounds=5,
+    )
+    validate_probability_matrix(vp_cbt)
+    validate_probability_matrix(tp_cbt)
+    assert len(imps_cbt) > 0
+    assert cbt_meta["use_native_text"] is True
+    assert cbt_meta["n_features"] < cb_meta["n_features"]
     assert not (tmp_path / "catboost_info").exists()
 
 
 def test_classical_cli_parsers_and_resumable_assembly(tmp_path: Path) -> None:
-    assert _parse_models_arg("all") == ["linear_word", "linear", "lgbm", "catboost"]
+    assert _parse_models_arg("all") == [
+        "linear_word",
+        "linear",
+        "nbsvm",
+        "lgbm",
+        "xgb",
+        "catboost",
+        "catboost_text",
+    ]
+    assert _parse_models_arg("xgb,nbsvm,catboost_text") == ["nbsvm", "xgb", "catboost_text"]
     assert _parse_models_arg("catboost,linear") == ["linear", "catboost"]
     assert _parse_folds_arg("2,0,4", n_splits=5) == [0, 2, 4]
     with pytest.raises(ValueError, match="Unknown model"):

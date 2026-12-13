@@ -8,6 +8,7 @@ from typing import Any
 
 import lightgbm as lgb
 from lightgbm import LGBMClassifier
+from sklearn.calibration import CalibratedClassifierCV
 from sklearn.linear_model import LogisticRegression
 
 
@@ -34,6 +35,27 @@ def make_logistic_regression(
     else:
         kwargs["C"] = 1.0 / alpha
     return LogisticRegression(**kwargs)
+
+
+def make_calibrated_classifier(
+    estimator: Any,
+    *,
+    method: str = "sigmoid",
+    cv: Any = 3,
+    n_jobs: int | None = None,
+) -> CalibratedClassifierCV:
+    """Instantiate CalibratedClassifierCV across sklearn <1.2 (base_estimator) and >=1.2 (estimator)."""
+    params = inspect.signature(CalibratedClassifierCV.__init__).parameters
+    kwargs: dict[str, Any] = {
+        "method": method,
+        "cv": cv,
+        "n_jobs": n_jobs,
+    }
+    if "estimator" in params:
+        kwargs["estimator"] = estimator
+    else:
+        kwargs["base_estimator"] = estimator
+    return CalibratedClassifierCV(**kwargs)
 
 
 def fit_lgbm_early_stopping(

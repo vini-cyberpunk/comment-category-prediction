@@ -115,12 +115,16 @@ class ClassicalPaths:
     root: Path
     train_path: Path
     test_path: Path
+    sample_path: Path
     folds_path: Path
     manifest_path: Path
     artifacts_dir: Path
     checkpoints_dir: Path
     summary_path: Path
     error_analysis_path: Path
+    stack_oof_path: Path
+    stack_test_path: Path
+    stack_summary_path: Path
 
     @classmethod
     def from_root(cls, root: Path | str | None = None) -> ClassicalPaths:
@@ -132,10 +136,14 @@ class ClassicalPaths:
             root=base,
             train_path=fp.train_path,
             test_path=fp.test_path,
+            sample_path=fp.sample_path,
             folds_path=fp.folds_path,
             manifest_path=fp.manifest_path,
             artifacts_dir=artifacts_dir,
             checkpoints_dir=artifacts_dir / "checkpoints",
             summary_path=artifacts_dir / "classical_benchmark_summary.json",
             error_analysis_path=artifacts_dir / "error_analysis_summary.json",
+            stack_oof_path=artifacts_dir / "classical_stack_oof.npy",
+            stack_test_path=artifacts_dir / "classical_stack_test.npy",
+            stack_summary_path=artifacts_dir / "classical_stack_summary.json",
         )
