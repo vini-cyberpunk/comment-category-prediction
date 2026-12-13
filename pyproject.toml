@@ -1,0 +1,75 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "comment-category-prediction"
+version = "0.1.0"
+description = "Modular, leak-free ML pipeline for multi-class comment category prediction."
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "catboost>=1.2.10",
+    "lightgbm>=4.7.0",
+    "matplotlib>=3.9.0",
+    "numpy>=1.26.0",
+    "pandas>=2.2.0",
+    "pyarrow>=17.0.0",
+    "pyyaml>=6.0.0",
+    "scikit-learn>=1.5.0",
+    "scipy>=1.13.0",
+    "seaborn>=0.13.0",
+]
+
+[dependency-groups]
+dev = [
+    "ipykernel>=6.29.0",
+    "jupyter>=1.1.0",
+    "mypy>=1.11.0",
+    "nbclient>=0.10.0",
+    "nbconvert>=7.16.0",
+    "nbformat>=5.10.0",
+    "pandas-stubs>=2.2.0",
+    "pytest>=8.3.0",
+    "ruff>=0.6.0",
+    "types-PyYAML>=6.0.12",
+]
+
+[project.scripts]
+ccp-stage1 = "comment_category_prediction.cli:main"
+ccp-stage2 = "comment_category_prediction.stage2_cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/comment_category_prediction"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+extend-exclude = ["notebooks/archive"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B", "UP", "N", "SIM", "RUF"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unused_configs = true
+mypy_path = "src"
+packages = ["comment_category_prediction"]
+
+[[tool.mypy.overrides]]
+module = [
+    "scipy.*",
+    "sklearn.*",
+    "matplotlib.*",
+    "pyarrow.*",
+    "lightgbm.*",
+    "catboost.*",
+]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

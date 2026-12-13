@@ -1,0 +1,34 @@
+# Byte-compiled / Python artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+
+# Virtual environments and caches
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.ipynb_checkpoints/
+
+# Data, model binaries, and runtime artifacts
+data/
+artifacts/
+models/
+catboost_info/
+*.csv
+*.parquet
+*.pkl
+*.joblib
+*.pt
+*.bin
+*.onnx
+*.npy
+*.npz
+
+# Environment files
+.env
+.env.*

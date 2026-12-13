@@ -1,0 +1,137 @@
+"""Configuration constants and path/CV contracts for Stage 1."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+
+NUMERIC_COLUMNS: tuple[str, ...] = (
+    "post_id",
+    "emoticon_1",
+    "emoticon_2",
+    "emoticon_3",
+    "upvote",
+    "downvote",
+    "if_1",
+    "if_2",
+)
+
+NON_NEGATIVE_COUNT_COLUMNS: tuple[str, ...] = (
+    "emoticon_1",
+    "emoticon_2",
+    "emoticon_3",
+    "upvote",
+    "downvote",
+    "if_1",
+    "if_2",
+)
+
+CATEGORICAL_COLUMNS: tuple[str, ...] = ("race", "religion", "gender")
+BOOLEAN_COLUMNS: tuple[str, ...] = ("disability",)
+TEXT_COLUMN: str = "comment"
+DATE_COLUMN: str = "created_date"
+TARGET_COLUMN: str = "label"
+VALID_LABELS: tuple[int, ...] = (0, 1, 2, 3)
+
+TEST_COLUMNS: tuple[str, ...] = (
+    "created_date",
+    "post_id",
+    "emoticon_1",
+    "emoticon_2",
+    "emoticon_3",
+    "upvote",
+    "downvote",
+    "if_1",
+    "if_2",
+    "race",
+    "religion",
+    "gender",
+    "disability",
+    "comment",
+)
+
+TRAIN_COLUMNS: tuple[str, ...] = (*TEST_COLUMNS, TARGET_COLUMN)
+SAMPLE_COLUMNS: tuple[str, ...] = ("ID", "label")
+
+
+@dataclass(frozen=True)
+class Stage1Paths:
+    """Resolved workspace paths for Stage 1 inputs and outputs."""
+
+    root: Path
+    raw_dir: Path
+    train_path: Path
+    test_path: Path
+    sample_path: Path
+    processed_dir: Path
+    folds_path: Path
+    artifacts_dir: Path
+    forensics_path: Path
+    configs_dir: Path
+    manifest_path: Path
+
+    @classmethod
+    def from_root(cls, root: Path | str | None = None) -> Stage1Paths:
+        """Construct standard project paths relative to repository root."""
+        base = Path(root).resolve() if root is not None else Path.cwd().resolve()
+        raw_dir = base / "data" / "raw"
+        processed_dir = base / "data" / "processed"
+        artifacts_dir = base / "artifacts" / "stage1"
+        configs_dir = base / "configs"
+        return cls(
+            root=base,
+            raw_dir=raw_dir,
+            train_path=raw_dir / "train.csv",
+            test_path=raw_dir / "test.csv",
+            sample_path=raw_dir / "Sample.csv",
+            processed_dir=processed_dir,
+            folds_path=processed_dir / "train_folds.parquet",
+            artifacts_dir=artifacts_dir,
+            forensics_path=artifacts_dir / "forensics_summary.json",
+            configs_dir=configs_dir,
+            manifest_path=configs_dir / "cv_manifest.json",
+        )
+
+
+@dataclass(frozen=True)
+class CVConfig:
+    """Locked cross-validation contract parameters."""
+
+    n_splits: int = 5
+    random_state: int = 42
+    strategy: str = "StratifiedGroupKFold"
+    group_key: str = "canonical_comment_hash"
+    stratify_target: str = "label"
+    denoise_long_singletons: bool = True
+    min_corpus_size_for_denoise: int = 1000
+
+
+@dataclass(frozen=True)
+class Stage2Paths:
+    """Resolved workspace paths for Stage 2 inputs, checkpoints, and outputs."""
+
+    root: Path
+    train_path: Path
+    test_path: Path
+    folds_path: Path
+    manifest_path: Path
+    artifacts_dir: Path
+    checkpoints_dir: Path
+    summary_path: Path
+
+    @classmethod
+    def from_root(cls, root: Path | str | None = None) -> Stage2Paths:
+        """Construct standard Stage 2 project paths relative to repository root."""
+        base = Path(root).resolve() if root is not None else Path.cwd().resolve()
+        s1 = Stage1Paths.from_root(base)
+        artifacts_dir = base / "artifacts" / "stage2"
+        return cls(
+            root=base,
+            train_path=s1.train_path,
+            test_path=s1.test_path,
+            folds_path=s1.folds_path,
+            manifest_path=s1.manifest_path,
+            artifacts_dir=artifacts_dir,
+            checkpoints_dir=artifacts_dir / "checkpoints",
+            summary_path=artifacts_dir / "classical_benchmark_summary.json",
+        )
