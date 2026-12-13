@@ -38,6 +38,7 @@ dev = [
 [project.scripts]
 ccp-forensics = "comment_category_prediction.forensics_cli:main"
 ccp-train-classical = "comment_category_prediction.classical_cli:main"
+ccp-error-analysis = "comment_category_prediction.error_analysis_cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/comment_category_prediction"]

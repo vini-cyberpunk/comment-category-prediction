@@ -601,7 +601,7 @@ def run_full_forensics(
     sample: pd.DataFrame,
     schema_report: dict[str, Any],
 ) -> dict[str, Any]:
-    """Execute complete Stage 1 forensic audit and train-vs-test parity analysis."""
+    """Execute complete data forensic audit and train-vs-test parity analysis."""
     numeric_parity: dict[str, Any] = {}
     for col in NUMERIC_COLUMNS:
         numeric_parity[col] = {

@@ -7,11 +7,10 @@
   - `src/comment_category_prediction/features.py`
   - `src/comment_category_prediction/metrics.py`
   - `src/comment_category_prediction/compat.py`
-  - `src/comment_category_prediction/legacy.py`
   - `src/comment_category_prediction/classical_models.py`
   - `src/comment_category_prediction/classical_cli.py`
   - `notebooks/02_classical_ml_progression.ipynb`
-  - `artifacts/stage2/classical_benchmark_summary.json` (plus `{linear_word,sparse_linear,lightgbm,catboost}_{oof,test}.npy`)
+  - `artifacts/classical/classical_benchmark_summary.json` (plus `{linear_word,sparse_linear,lightgbm,catboost}_{oof,test}.npy`)
 
 ---
 
@@ -46,14 +45,14 @@ To preserve model diversity for downstream stacking and Transformer blending, **
    - **Rejected Alternative (CPU Default):** CatBoost's online string `text_features` imposes substantial CPU runtime overhead while underperforming dense SVD + inner-CV text features; native `text_features` remains opt-in via `--catboost-native-text`.
 
 ### 2.4 Calibrated Probabilities and Nested OOF Macro-F1 Optimization
-- All classical Level-1 families optimize proper multiclass log-loss directly without `class_weight="balanced"`, preserving calibrated probability simplex outputs in `artifacts/stage2/*_{oof,test}.npy`.
+- All classical Level-1 families optimize proper multiclass log-loss directly without `class_weight="balanced"`, preserving calibrated probability simplex outputs in `artifacts/classical/*_{oof,test}.npy`.
 - Positive class multipliers $w = (1, w_1, w_2, w_3)$ for Macro F1 are evaluated strictly via nested outer CV (`nested_oof_multiplier_tuning`), fitting multipliers on 4 training folds (`folds != k`) and scoring on the held-out fold (`folds == k`).
 
 ---
 
 ## 3. Verified 5-Fold OOF Results
 
-All figures below come directly from `artifacts/stage2/classical_benchmark_summary.json` (198,000 OOF rows across the locked 5-fold split):
+All figures below come directly from `artifacts/classical/classical_benchmark_summary.json` (198,000 OOF rows across the locked 5-fold split):
 
 | Model | Raw Macro F1 | Nested Macro F1 | Delta F1 | Log-Loss | Nested Acc | Class 0 F1 | Class 1 F1 | Class 2 F1 | Class 3 F1 |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -72,13 +71,12 @@ All figures below come directly from `artifacts/stage2/classical_benchmark_summa
 - **Key Verified Deltas:**
   - Adding `char_wb (3,4)` subwords (`sparse_linear` vs. `linear_word`) improved raw Macro F1 by `+0.017361`, nested Macro F1 by `+0.012703`, Class 3 F1 by `+0.026708`, and reduced Log-Loss by `0.018909`.
   - Tree interactions over unified `if_1`/`if_2` regimes, OOF `post_id` encodings, SVD, and inner-CV text features (`lightgbm` vs. `sparse_linear`) added `+0.017081` nested Macro F1, `+0.038538` Class 3 F1, and reduced Log-Loss by `0.031734`.
-  - **Legacy Reference Note:** Full 5-fold legacy reproduction (`--models legacy`) is deferred/optional because sparse 101k-feature LightGBM trees impose heavy CPU cost; the archived single-split notebook (`notebooks/archive/23f3002456-notebook-t12026.ipynb`) reported `0.8240` Macro F1 for its LR/LightGBM voting blend (Class 3 F1 `0.66`), which both `lightgbm` (`0.838020`) and `catboost` (`0.836618`) surpass on the duplicate-grouped 5-fold split.
+  - **Legacy Reference Note:** The archived single-split notebook (`notebooks/archive/23f3002456-notebook-t12026.ipynb`) reported `0.8240` Macro F1 for its LR/LightGBM voting blend (Class 3 F1 `0.66`); both `lightgbm` (`0.838020`) and `catboost` (`0.836618`) surpass that mark on the stricter duplicate-grouped 5-fold split.
 
 ---
 
 ## 4. Reproducible Execution
 
 ```bash
-uv run ccp-train-classical --device cpu --models linear_word,linear,lgbm,catboost --folds 0,1,2,3,4
+uv run ccp-train-classical --device cpu --models all --folds 0,1,2,3,4
 ```
-Optional legacy reproduction remains available via `--models legacy --legacy-max-features 20000` (or full features with `--models legacy`).

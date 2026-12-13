@@ -1,4 +1,4 @@
-"""Unified, leak-free Stage 2 feature engineering shared across train, val, test, and serving."""
+"""Unified, leak-free feature engineering shared across train, val, test, and serving."""
 
 from __future__ import annotations
 
@@ -166,7 +166,7 @@ def extract_base_features(df: pd.DataFrame) -> pd.DataFrame:
     raw_text = df[TEXT_COLUMN].fillna("").astype(str)
     text_list = raw_text.tolist()
 
-    # Exact internal platform features + regime boundaries discovered in Stage 1
+    # Exact internal platform features + regime boundaries identified during data forensics
     if_1 = df["if_1"].to_numpy(dtype=np.float64)
     if_2 = df["if_2"].to_numpy(dtype=np.float64)
     if1_int = df["if_1"].to_numpy(dtype=np.int64)

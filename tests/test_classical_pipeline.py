@@ -30,7 +30,6 @@ from comment_category_prediction.features import (
     SmoothedOOFTargetEncoder,
     extract_base_features,
 )
-from comment_category_prediction.legacy import prepare_legacy_frame, train_legacy_fold
 from comment_category_prediction.metrics import (
     evaluate_multiclass,
     nested_oof_multiplier_tuning,
@@ -101,7 +100,7 @@ def test_extract_base_features_parity_and_bug_fixes() -> None:
         for col in (*BASE_CATEGORICAL_COLUMNS, "comment_raw"):
             assert single.loc[df.index[i], col] == batch.loc[df.index[i], col]
 
-    # Verify legacy sentence_count_log bug is fixed
+    # Verify sentence_count_log1p matches sentence_count (not avg_sentence_len)
     assert batch.loc[0, "sentence_count"] == 3.0
     assert batch.loc[0, "sentence_count_log1p"] == pytest.approx(np.log1p(3.0))
     assert batch.loc[0, "double_dot_count"] == 1.0
@@ -271,21 +270,6 @@ def test_classical_trainers_and_latency_on_tiny_synthetic_data(
     b_tr = base_tr_all.loc[tr_mask]
     b_va = base_tr_all.loc[va_mask]
 
-    leg_tr = prepare_legacy_frame(train_df)
-    leg_te = prepare_legacy_frame(test_df)
-    leg_out = train_legacy_fold(
-        leg_tr,
-        leg_te,
-        tr_mask,
-        va_mask,
-        y_tr,
-        max_features_lgbm=100,
-        n_estimators_lgbm=10,
-    )
-    for va_p, te_p in leg_out.values():
-        validate_probability_matrix(va_p)
-        validate_probability_matrix(te_p)
-
     vp_lin, tp_lin, bundle, _ = train_sparse_linear_fold(b_tr, b_va, base_te_all, y_tr, g_tr)
     validate_probability_matrix(vp_lin)
     validate_probability_matrix(tp_lin)
@@ -313,7 +297,7 @@ def test_classical_trainers_and_latency_on_tiny_synthetic_data(
 
 
 def test_classical_cli_parsers_and_resumable_assembly(tmp_path: Path) -> None:
-    assert _parse_models_arg("all") == ["legacy", "linear_word", "linear", "lgbm", "catboost"]
+    assert _parse_models_arg("all") == ["linear_word", "linear", "lgbm", "catboost"]
     assert _parse_models_arg("catboost,linear") == ["linear", "catboost"]
     assert _parse_folds_arg("2,0,4", n_splits=5) == [0, 2, 4]
     with pytest.raises(ValueError, match="Unknown model"):

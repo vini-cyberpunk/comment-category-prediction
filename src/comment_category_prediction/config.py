@@ -77,7 +77,7 @@ class ForensicsPaths:
         base = Path(root).resolve() if root is not None else Path.cwd().resolve()
         raw_dir = base / "data" / "raw"
         processed_dir = base / "data" / "processed"
-        artifacts_dir = base / "artifacts" / "stage1"
+        artifacts_dir = base / "artifacts" / "forensics"
         configs_dir = base / "configs"
         return cls(
             root=base,
@@ -93,10 +93,6 @@ class ForensicsPaths:
             configs_dir=configs_dir,
             manifest_path=configs_dir / "cv_manifest.json",
         )
-
-
-# Backward-compatible alias for already-executed notebooks/01_data_forensics_and_eda.ipynb.
-Stage1Paths = ForensicsPaths
 
 
 @dataclass(frozen=True)
@@ -124,13 +120,14 @@ class ClassicalPaths:
     artifacts_dir: Path
     checkpoints_dir: Path
     summary_path: Path
+    error_analysis_path: Path
 
     @classmethod
     def from_root(cls, root: Path | str | None = None) -> ClassicalPaths:
         """Construct classical modeling paths relative to repository root."""
         base = Path(root).resolve() if root is not None else Path.cwd().resolve()
         fp = ForensicsPaths.from_root(base)
-        artifacts_dir = base / "artifacts" / "stage2"
+        artifacts_dir = base / "artifacts" / "classical"
         return cls(
             root=base,
             train_path=fp.train_path,
@@ -140,4 +137,5 @@ class ClassicalPaths:
             artifacts_dir=artifacts_dir,
             checkpoints_dir=artifacts_dir / "checkpoints",
             summary_path=artifacts_dir / "classical_benchmark_summary.json",
+            error_analysis_path=artifacts_dir / "error_analysis_summary.json",
         )

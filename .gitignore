@@ -18,6 +18,7 @@ dist/
 data/
 artifacts/
 models/
+submissions/
 catboost_info/
 *.csv
 *.parquet

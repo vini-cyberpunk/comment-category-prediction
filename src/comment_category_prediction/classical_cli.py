@@ -28,7 +28,6 @@ from comment_category_prediction.config import (
 )
 from comment_category_prediction.cv import verify_cv_invariants
 from comment_category_prediction.features import extract_base_features
-from comment_category_prediction.legacy import prepare_legacy_frame, train_legacy_fold
 from comment_category_prediction.metrics import (
     evaluate_multiclass,
     nested_oof_multiplier_tuning,
@@ -37,7 +36,7 @@ from comment_category_prediction.metrics import (
 from comment_category_prediction.schema import load_and_validate_raw_data
 from comment_category_prediction.text_utils import compute_file_sha256
 
-ALL_MODEL_GROUPS = ("legacy", "linear_word", "linear", "lgbm", "catboost")
+ALL_MODEL_GROUPS = ("linear_word", "linear", "lgbm", "catboost")
 
 
 def _parse_models_arg(raw: str) -> list[str]:
@@ -235,8 +234,6 @@ def run_classical_pipeline(
     folds_arg: str = "0,1,2,3,4",
     device: str = "cpu",
     overwrite: bool = False,
-    legacy_max_features: int | None = None,
-    legacy_lgbm_estimators: int = 400,
     catboost_native_text: bool = False,
     seed: int = 42,
 ) -> dict[str, Any]:
@@ -273,59 +270,17 @@ def run_classical_pipeline(
     groups = ordered_folds["canonical_comment_hash"].to_numpy()
     y = train_df[TARGET_COLUMN].to_numpy(dtype=np.int64)
 
-    need_unified_base = any(m in selected_groups for m in ("linear_word", "linear", "lgbm", "catboost"))
     t_feat = time.perf_counter()
-    base_train_all = extract_base_features(train_df) if need_unified_base else pd.DataFrame()
-    base_test_all = extract_base_features(test_df) if need_unified_base else pd.DataFrame()
-    if need_unified_base:
-        print(
-            f"[classical] extracted base features in {time.perf_counter() - t_feat:.1f}s",
-            flush=True,
-        )
-
-    if "legacy" in selected_groups:
-        leg_tr_all = prepare_legacy_frame(train_df)
-        leg_te_all = prepare_legacy_frame(test_df)
-        for fold_idx in selected_folds:
-            p_lr = _fold_ckpt_path(paths, "legacy_lr", fold_idx)
-            p_lgbm = _fold_ckpt_path(paths, "legacy_lgbm", fold_idx)
-            p_blend = _fold_ckpt_path(paths, "legacy_voting_blend", fold_idx)
-            if not overwrite and p_lr.exists() and p_lgbm.exists() and p_blend.exists():
-                print(f"[classical] legacy fold={fold_idx} skipped (cached)", flush=True)
-                continue
-            t_fold = time.perf_counter()
-            print(f"[classical] legacy fold={fold_idx} start...", flush=True)
-            tr_mask = folds != fold_idx
-            va_mask = folds == fold_idx
-            val_idx = np.flatnonzero(va_mask).astype(np.int64)
-            out = train_legacy_fold(
-                leg_tr_all,
-                leg_te_all,
-                tr_mask,
-                va_mask,
-                y[tr_mask],
-                max_features_lgbm=legacy_max_features,
-                n_estimators_lgbm=legacy_lgbm_estimators,
-            )
-            for key in ("legacy_lr", "legacy_lgbm", "legacy_voting_blend"):
-                vp, tp = out[key]
-                _save_fold_checkpoint(
-                    _fold_ckpt_path(paths, key, fold_idx),
-                    val_idx,
-                    vp,
-                    tp,
-                    {"legacy_max_features": legacy_max_features},
-                )
-            print(
-                f"[classical] legacy fold={fold_idx} done in {time.perf_counter() - t_fold:.1f}s",
-                flush=True,
-            )
+    base_train_all = extract_base_features(train_df)
+    base_test_all = extract_base_features(test_df)
+    print(
+        f"[classical] extracted base features in {time.perf_counter() - t_feat:.1f}s",
+        flush=True,
+    )
 
     latency_report: dict[str, float] | None = None
 
     for fold_idx in selected_folds:
-        if not need_unified_base:
-            break
         tr_mask = folds != fold_idx
         va_mask = folds == fold_idx
         val_idx = np.flatnonzero(va_mask).astype(np.int64)
@@ -492,9 +447,6 @@ def run_classical_pipeline(
         summary["sparse_linear_cpu_latency_ms"] = latency_report
 
     all_keys = (
-        "legacy_lr",
-        "legacy_lgbm",
-        "legacy_voting_blend",
         "linear_word",
         "sparse_linear",
         "lightgbm",
@@ -543,7 +495,7 @@ def main() -> None:
         "--models",
         type=str,
         default="all",
-        help="Comma-separated model groups: all or subset of legacy,linear_word,linear,lgbm,catboost.",
+        help="Comma-separated model groups: all or subset of linear_word,linear,lgbm,catboost.",
     )
     parser.add_argument(
         "--folds",
@@ -555,18 +507,6 @@ def main() -> None:
         "--overwrite",
         action="store_true",
         help="Re-run folds even if checkpoints already exist.",
-    )
-    parser.add_argument(
-        "--legacy-max-features",
-        type=int,
-        default=None,
-        help="Optional TF-IDF max_features cap for legacy LightGBM reproduction.",
-    )
-    parser.add_argument(
-        "--legacy-lgbm-estimators",
-        type=int,
-        default=400,
-        help="Number of trees for legacy LightGBM reproduction (default: 400).",
     )
     parser.add_argument(
         "--catboost-native-text",
@@ -582,8 +522,6 @@ def main() -> None:
         folds_arg=args.folds,
         device=args.device,
         overwrite=args.overwrite,
-        legacy_max_features=args.legacy_max_features,
-        legacy_lgbm_estimators=args.legacy_lgbm_estimators,
         catboost_native_text=args.catboost_native_text,
         seed=args.seed,
     )
