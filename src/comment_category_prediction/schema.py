@@ -15,7 +15,7 @@ from comment_category_prediction.config import (
     TEXT_COLUMN,
     TRAIN_COLUMNS,
     VALID_LABELS,
-    Stage1Paths,
+    ForensicsPaths,
 )
 
 
@@ -129,7 +129,7 @@ def validate_sample_submission(
 
 
 def load_and_validate_raw_data(
-    paths: Stage1Paths,
+    paths: ForensicsPaths,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict[str, Any]]:
     """Load raw CSV files and validate all schema contracts."""
     train_df = pd.read_csv(paths.train_path)

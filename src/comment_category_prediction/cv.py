@@ -15,7 +15,7 @@ from comment_category_prediction.config import (
     TEXT_COLUMN,
     VALID_LABELS,
     CVConfig,
-    Stage1Paths,
+    ForensicsPaths,
 )
 from comment_category_prediction.text_utils import (
     build_canonical_comment_keys,
@@ -172,7 +172,7 @@ def build_cv_splits(
 def save_cv_artifacts(
     folds_df: pd.DataFrame,
     verification: dict[str, Any],
-    paths: Stage1Paths,
+    paths: ForensicsPaths,
     config: CVConfig | None = None,
 ) -> dict[str, Any]:
     """Persist fold assignments to Parquet and write the git-tracked CV manifest."""

@@ -36,8 +36,8 @@ dev = [
 ]
 
 [project.scripts]
-ccp-stage1 = "comment_category_prediction.cli:main"
-ccp-stage2 = "comment_category_prediction.stage2_cli:main"
+ccp-forensics = "comment_category_prediction.forensics_cli:main"
+ccp-train-classical = "comment_category_prediction.classical_cli:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/comment_category_prediction"]

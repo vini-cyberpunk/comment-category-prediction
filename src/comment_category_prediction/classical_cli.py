@@ -1,9 +1,10 @@
-"""Resumable CLI and orchestration for Stage 2 classical ML progression."""
+"""Resumable CLI and orchestration for classical ML training and evaluation."""
 
 from __future__ import annotations
 
 import argparse
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +12,20 @@ import numpy as np
 import pandas as pd
 from numpy.typing import NDArray
 
-from comment_category_prediction.config import TARGET_COLUMN, VALID_LABELS, Stage1Paths, Stage2Paths
+from comment_category_prediction.classical_models import (
+    GBDTTextFeatures,
+    benchmark_single_comment_latency,
+    build_gbdt_text_features_fold,
+    train_catboost_fold,
+    train_lightgbm_fold,
+    train_sparse_linear_fold,
+)
+from comment_category_prediction.config import (
+    TARGET_COLUMN,
+    VALID_LABELS,
+    ClassicalPaths,
+    ForensicsPaths,
+)
 from comment_category_prediction.cv import verify_cv_invariants
 from comment_category_prediction.features import extract_base_features
 from comment_category_prediction.legacy import prepare_legacy_frame, train_legacy_fold
@@ -21,14 +35,6 @@ from comment_category_prediction.metrics import (
     validate_probability_matrix,
 )
 from comment_category_prediction.schema import load_and_validate_raw_data
-from comment_category_prediction.stage2_models import (
-    GBDTTextFeatures,
-    benchmark_single_comment_latency,
-    build_gbdt_text_features_fold,
-    train_catboost_fold,
-    train_lightgbm_fold,
-    train_sparse_linear_fold,
-)
 from comment_category_prediction.text_utils import compute_file_sha256
 
 ALL_MODEL_GROUPS = ("legacy", "linear_word", "linear", "lgbm", "catboost")
@@ -42,7 +48,6 @@ def _parse_models_arg(raw: str) -> list[str]:
     invalid = [t for t in tokens if t not in valid]
     if invalid:
         raise ValueError(f"Unknown model group(s) {invalid}. Valid options: all, {sorted(valid)}")
-    # Preserve deterministic execution order without duplicates
     return [m for m in ALL_MODEL_GROUPS if m in set(tokens)]
 
 
@@ -56,7 +61,7 @@ def _parse_folds_arg(raw: str, n_splits: int) -> list[int]:
     return folds
 
 
-def _fold_ckpt_path(paths: Stage2Paths, model_key: str, fold_idx: int) -> Path:
+def _fold_ckpt_path(paths: ClassicalPaths, model_key: str, fold_idx: int) -> Path:
     return paths.checkpoints_dir / model_key / f"fold_{fold_idx}.npz"
 
 
@@ -80,7 +85,7 @@ def _save_fold_checkpoint(
 
 
 def _load_or_build_gbdt_text_features(
-    paths: Stage2Paths,
+    paths: ClassicalPaths,
     base_train: pd.DataFrame,
     base_val: pd.DataFrame,
     base_test: pd.DataFrame,
@@ -93,6 +98,7 @@ def _load_or_build_gbdt_text_features(
 ) -> GBDTTextFeatures:
     ckpt = paths.checkpoints_dir / "gbdt_text" / f"fold_{fold_idx}.npz"
     if ckpt.exists() and not overwrite:
+        print(f"[classical] fold={fold_idx} loading cached gbdt_text features", flush=True)
         data = np.load(ckpt, allow_pickle=False)
         names = [str(x) for x in data["feature_names"].tolist()]
         return GBDTTextFeatures(
@@ -102,6 +108,8 @@ def _load_or_build_gbdt_text_features(
             feature_names=names,
         )
 
+    t0 = time.perf_counter()
+    print(f"[classical] fold={fold_idx} building SVD + inner-CV text features...", flush=True)
     feats = build_gbdt_text_features_fold(
         base_train["comment_raw"],
         base_val["comment_raw"],
@@ -118,11 +126,15 @@ def _load_or_build_gbdt_text_features(
         test_feats=feats.test_feats.to_numpy(dtype=np.float32),
         feature_names=np.array(feats.feature_names),
     )
+    print(
+        f"[classical] fold={fold_idx} gbdt_text built in {time.perf_counter() - t0:.1f}s",
+        flush=True,
+    )
     return feats
 
 
 def assemble_completed_model(
-    paths: Stage2Paths,
+    paths: ClassicalPaths,
     model_key: str,
     y: NDArray[np.int64],
     folds: NDArray[np.int64],
@@ -216,7 +228,7 @@ def _load_existing_summary(path: Path) -> dict[str, Any]:
     return {"models": {}}
 
 
-def run_stage2_pipeline(
+def run_classical_pipeline(
     root: Path | str | None = None,
     *,
     models: str = "all",
@@ -228,9 +240,10 @@ def run_stage2_pipeline(
     catboost_native_text: bool = False,
     seed: int = 42,
 ) -> dict[str, Any]:
-    """Execute requested Stage 2 models/folds and update classical_benchmark_summary.json."""
-    paths = Stage2Paths.from_root(root)
-    s1_paths = Stage1Paths.from_root(paths.root)
+    """Execute requested classical ML models/folds and update classical_benchmark_summary.json."""
+    t_start = time.perf_counter()
+    paths = ClassicalPaths.from_root(root)
+    f_paths = ForensicsPaths.from_root(paths.root)
 
     with paths.manifest_path.open("r", encoding="utf-8") as fh:
         manifest = json.load(fh)
@@ -242,13 +255,18 @@ def run_stage2_pipeline(
             f"Locked CV checksum mismatch: expected {expected_folds_sha}, got {actual_folds_sha}."
         )
 
-    train_df, test_df, _, _ = load_and_validate_raw_data(s1_paths)
+    train_df, test_df, _, _ = load_and_validate_raw_data(f_paths)
     folds_df = pd.read_parquet(paths.folds_path)
     n_splits = int(manifest["n_splits"])
     verify_cv_invariants(folds_df, train_df, n_splits=n_splits)
 
     selected_groups = _parse_models_arg(models)
     selected_folds = _parse_folds_arg(folds_arg, n_splits)
+    print(
+        f"[classical] models={selected_groups} folds={selected_folds} device={device} "
+        f"overwrite={overwrite}",
+        flush=True,
+    )
 
     ordered_folds = folds_df.sort_values("row_id").reset_index(drop=True)
     folds = ordered_folds["fold"].to_numpy(dtype=np.int64)
@@ -256,8 +274,14 @@ def run_stage2_pipeline(
     y = train_df[TARGET_COLUMN].to_numpy(dtype=np.int64)
 
     need_unified_base = any(m in selected_groups for m in ("linear_word", "linear", "lgbm", "catboost"))
+    t_feat = time.perf_counter()
     base_train_all = extract_base_features(train_df) if need_unified_base else pd.DataFrame()
     base_test_all = extract_base_features(test_df) if need_unified_base else pd.DataFrame()
+    if need_unified_base:
+        print(
+            f"[classical] extracted base features in {time.perf_counter() - t_feat:.1f}s",
+            flush=True,
+        )
 
     if "legacy" in selected_groups:
         leg_tr_all = prepare_legacy_frame(train_df)
@@ -267,7 +291,10 @@ def run_stage2_pipeline(
             p_lgbm = _fold_ckpt_path(paths, "legacy_lgbm", fold_idx)
             p_blend = _fold_ckpt_path(paths, "legacy_voting_blend", fold_idx)
             if not overwrite and p_lr.exists() and p_lgbm.exists() and p_blend.exists():
+                print(f"[classical] legacy fold={fold_idx} skipped (cached)", flush=True)
                 continue
+            t_fold = time.perf_counter()
+            print(f"[classical] legacy fold={fold_idx} start...", flush=True)
             tr_mask = folds != fold_idx
             va_mask = folds == fold_idx
             val_idx = np.flatnonzero(va_mask).astype(np.int64)
@@ -289,6 +316,10 @@ def run_stage2_pipeline(
                     tp,
                     {"legacy_max_features": legacy_max_features},
                 )
+            print(
+                f"[classical] legacy fold={fold_idx} done in {time.perf_counter() - t_fold:.1f}s",
+                flush=True,
+            )
 
     latency_report: dict[str, float] | None = None
 
@@ -308,6 +339,7 @@ def run_stage2_pipeline(
         if "linear_word" in selected_groups:
             p_lw = _fold_ckpt_path(paths, "linear_word", fold_idx)
             if overwrite or not p_lw.exists():
+                print(f"[classical] linear_word fold={fold_idx} start...", flush=True)
                 vp, tp, _, meta = train_sparse_linear_fold(
                     b_tr,
                     b_va,
@@ -318,10 +350,17 @@ def run_stage2_pipeline(
                     seed=seed + fold_idx,
                 )
                 _save_fold_checkpoint(p_lw, val_idx, vp, tp, meta)
+                print(
+                    f"[classical] linear_word fold={fold_idx} done in {meta['fit_seconds']:.1f}s",
+                    flush=True,
+                )
+            else:
+                print(f"[classical] linear_word fold={fold_idx} skipped (cached)", flush=True)
 
         if "linear" in selected_groups:
             p_lin = _fold_ckpt_path(paths, "sparse_linear", fold_idx)
             if overwrite or not p_lin.exists():
+                print(f"[classical] sparse_linear fold={fold_idx} start...", flush=True)
                 vp, tp, bundle, meta = train_sparse_linear_fold(
                     b_tr,
                     b_va,
@@ -332,11 +371,17 @@ def run_stage2_pipeline(
                     seed=seed + fold_idx,
                 )
                 _save_fold_checkpoint(p_lin, val_idx, vp, tp, meta)
+                print(
+                    f"[classical] sparse_linear fold={fold_idx} done in {meta['fit_seconds']:.1f}s",
+                    flush=True,
+                )
                 if latency_report is None:
                     latency_report = benchmark_single_comment_latency(
                         bundle,
                         test_df.iloc[: min(200, len(test_df))],
                     )
+            else:
+                print(f"[classical] sparse_linear fold={fold_idx} skipped (cached)", flush=True)
 
         need_gbdt_text = any(m in selected_groups for m in ("lgbm", "catboost"))
         if need_gbdt_text:
@@ -359,6 +404,7 @@ def run_stage2_pipeline(
                     seed=seed,
                 )
                 if lgb_missing:
+                    print(f"[classical] lightgbm fold={fold_idx} start...", flush=True)
                     vp, tp, imps, meta = train_lightgbm_fold(
                         b_tr,
                         b_va,
@@ -382,7 +428,16 @@ def run_stage2_pipeline(
                         tp,
                         meta,
                     )
+                    print(
+                        f"[classical] lightgbm fold={fold_idx} done in {meta['fit_seconds']:.1f}s "
+                        f"(best_iter={meta['best_iteration']})",
+                        flush=True,
+                    )
+                elif "lgbm" in selected_groups:
+                    print(f"[classical] lightgbm fold={fold_idx} skipped (cached)", flush=True)
+
                 if cb_missing:
+                    print(f"[classical] catboost fold={fold_idx} start...", flush=True)
                     vp, tp, imps, meta = train_catboost_fold(
                         b_tr,
                         b_va,
@@ -407,6 +462,18 @@ def run_stage2_pipeline(
                         tp,
                         meta,
                     )
+                    print(
+                        f"[classical] catboost fold={fold_idx} done in {meta['fit_seconds']:.1f}s "
+                        f"(best_iter={meta['best_iteration']})",
+                        flush=True,
+                    )
+                elif "catboost" in selected_groups:
+                    print(f"[classical] catboost fold={fold_idx} skipped (cached)", flush=True)
+            else:
+                if "lgbm" in selected_groups:
+                    print(f"[classical] lightgbm fold={fold_idx} skipped (cached)", flush=True)
+                if "catboost" in selected_groups:
+                    print(f"[classical] catboost fold={fold_idx} skipped (cached)", flush=True)
 
     if base_train_all.empty:
         base_train_all = extract_base_features(train_df)
@@ -452,13 +519,18 @@ def run_stage2_pipeline(
         json.dump(summary, fh, indent=2)
         fh.write("\n")
 
+    print(
+        f"[classical] summary updated at {paths.summary_path} in "
+        f"{time.perf_counter() - t_start:.1f}s",
+        flush=True,
+    )
     return summary
 
 
 def main() -> None:
-    """CLI entrypoint for resumable Stage 2 classical ML training and evaluation."""
+    """CLI entrypoint for resumable classical ML training and evaluation."""
     parser = argparse.ArgumentParser(
-        description="Stage 2: resumable leak-free classical ML progression on locked 5-fold CV."
+        description="Resumable leak-free classical ML training and evaluation on locked 5-fold CV."
     )
     parser.add_argument("--root", type=Path, default=Path.cwd(), help="Repository root path.")
     parser.add_argument(
@@ -504,7 +576,7 @@ def main() -> None:
     parser.add_argument("--seed", type=int, default=42, help="Base random seed.")
     args = parser.parse_args()
 
-    summary = run_stage2_pipeline(
+    summary = run_classical_pipeline(
         args.root,
         models=args.models,
         folds_arg=args.folds,
@@ -516,13 +588,14 @@ def main() -> None:
         seed=args.seed,
     )
     completed = sorted(summary.get("models", {}).keys())
-    print(f"Stage 2 completed models in summary: {completed}")
+    print(f"Completed classical models in summary: {completed}", flush=True)
     for key in completed:
         m = summary["models"][key]
         print(
             f"  {key:20s} | raw_F1={m['raw_argmax']['macro_f1']:.4f} "
             f"| tuned_F1={m['nested_tuned']['macro_f1']:.4f} "
-            f"| log_loss={m['raw_argmax']['log_loss']:.4f}"
+            f"| log_loss={m['raw_argmax']['log_loss']:.4f}",
+            flush=True,
         )
 
 

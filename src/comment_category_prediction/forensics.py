@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import re
+from collections import Counter
 from typing import Any
 
 import numpy as np
 import pandas as pd
+from numpy.typing import NDArray
+from scipy.sparse import csr_matrix, hstack
 from scipy.stats import chi2_contingency, ks_2samp
-from sklearn.metrics import f1_score, mutual_info_score
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics import f1_score, mutual_info_score, roc_auc_score
+from sklearn.model_selection import StratifiedKFold
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
+from comment_category_prediction.compat import make_logistic_regression
 from comment_category_prediction.config import (
     CATEGORICAL_COLUMNS,
     NUMERIC_COLUMNS,
@@ -647,4 +655,268 @@ def run_full_forensics(
         "if_regimes_and_post_id": if_regimes_and_post_id,
         "text_and_minority_classes": text_and_minority,
         "synthetic_perturbations": perturbations,
+    }
+
+
+_LIGHT_WORD_RE = re.compile(r"[a-z0-9]+(?:'[a-z0-9]+)?")
+_VOWELS = frozenset("aeiouy")
+
+
+def compute_adversarial_validation(
+    train_df: pd.DataFrame,
+    test_df: pd.DataFrame,
+    *,
+    n_splits: int = 3,
+    max_tfidf_features: int = 40_000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Run 3-fold adversarial validation (train=0 vs test=1) on tabular + TF-IDF features."""
+    n_train = len(train_df)
+    n_test = len(test_df)
+    combined = pd.concat(
+        [
+            train_df.drop(columns=[TARGET_COLUMN], errors="ignore").reset_index(drop=True),
+            test_df.drop(columns=[TARGET_COLUMN], errors="ignore").reset_index(drop=True),
+        ],
+        ignore_index=True,
+    )
+    y_adv = np.concatenate(
+        [
+            np.zeros(n_train, dtype=np.int64),
+            np.ones(n_test, dtype=np.int64),
+        ]
+    )
+
+    text_series = combined[TEXT_COLUMN].fillna("").astype(str)
+    text_list = text_series.tolist()
+
+    num_frame = pd.DataFrame(
+        {
+            "post_id": combined["post_id"].to_numpy(dtype=np.float32),
+            "emoticon_1": combined["emoticon_1"].to_numpy(dtype=np.float32),
+            "emoticon_2": combined["emoticon_2"].to_numpy(dtype=np.float32),
+            "emoticon_3": combined["emoticon_3"].to_numpy(dtype=np.float32),
+            "upvote": combined["upvote"].to_numpy(dtype=np.float32),
+            "downvote": combined["downvote"].to_numpy(dtype=np.float32),
+            "if_1": combined["if_1"].to_numpy(dtype=np.float32),
+            "if_2": combined["if_2"].to_numpy(dtype=np.float32),
+            "disability": combined["disability"].astype(np.int64).to_numpy(dtype=np.float32),
+            "char_len": text_series.str.len().to_numpy(dtype=np.float32),
+            "word_len": np.fromiter(
+                (len(t.split()) for t in text_list),
+                dtype=np.float32,
+                count=len(text_list),
+            ),
+        }
+    )
+    num_cols = list(num_frame.columns)
+    num_mat = num_frame.to_numpy(dtype=np.float32)
+
+    cat_frame = pd.DataFrame(
+        {
+            col: combined[col].where(combined[col].notna(), "<MISSING>").astype(str)
+            for col in CATEGORICAL_COLUMNS
+        }
+    )
+
+    splitter = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=seed)
+    oof_preds = np.zeros(len(combined), dtype=np.float64)
+    fold_aucs: list[float] = []
+    coef_sums: dict[str, float] = {}
+
+    for fold_idx, (tr_idx, va_idx) in enumerate(splitter.split(num_mat, y_adv)):
+        scaler = StandardScaler()
+        x_num_tr = csr_matrix(
+            np.clip(scaler.fit_transform(num_mat[tr_idx]), -10.0, 10.0).astype(np.float32)
+        )
+        x_num_va = csr_matrix(
+            np.clip(scaler.transform(num_mat[va_idx]), -10.0, 10.0).astype(np.float32)
+        )
+
+        ohe = OneHotEncoder(handle_unknown="ignore", dtype=np.float32)
+        x_cat_tr = ohe.fit_transform(cat_frame.iloc[tr_idx])
+        x_cat_va = ohe.transform(cat_frame.iloc[va_idx])
+
+        eff_min_df = min(5, max(1, len(tr_idx) // 50))
+        tfidf = TfidfVectorizer(
+            ngram_range=(1, 2),
+            min_df=eff_min_df,
+            max_features=max_tfidf_features,
+            sublinear_tf=True,
+            dtype=np.float32,
+            token_pattern=r"(?u)\b\w+\b",
+        )
+        x_txt_tr = tfidf.fit_transform(text_series.iloc[tr_idx])
+        x_txt_va = tfidf.transform(text_series.iloc[va_idx])
+
+        x_tr = csr_matrix(hstack([x_num_tr, x_cat_tr, x_txt_tr]).tocsr())
+        x_va = csr_matrix(hstack([x_num_va, x_cat_va, x_txt_va]).tocsr())
+
+        clf = make_logistic_regression(
+            alpha=1.0,
+            max_iter=150,
+            tol=1e-3,
+            solver="lbfgs",
+            random_state=seed + fold_idx,
+        )
+        clf.fit(x_tr, y_adv[tr_idx])
+        va_probs = np.asarray(clf.predict_proba(x_va), dtype=np.float64)[:, 1]
+        oof_preds[va_idx] = va_probs
+        fold_aucs.append(round(float(roc_auc_score(y_adv[va_idx], va_probs)), 6))
+
+        feat_names = (
+            num_cols
+            + [f"cat::{name}" for name in ohe.get_feature_names_out(list(CATEGORICAL_COLUMNS))]
+            + [f"tfidf::{name}" for name in tfidf.get_feature_names_out()]
+        )
+        coefs: NDArray[np.float64] = np.asarray(clf.coef_, dtype=np.float64).ravel()
+        for fname, val in zip(feat_names, coefs.tolist(), strict=True):
+            coef_sums[fname] = coef_sums.get(fname, 0.0) + float(val)
+
+    oof_auc = round(float(roc_auc_score(y_adv, oof_preds)), 6)
+    shift_detected = oof_auc > 0.52
+    top_features: list[dict[str, Any]] = []
+    if shift_detected:
+        ranked = sorted(
+            (
+                (fname, total / float(n_splits))
+                for fname, total in coef_sums.items()
+            ),
+            key=lambda kv: abs(kv[1]),
+            reverse=True,
+        )[:15]
+        for fname, mean_coef in ranked:
+            top_features.append(
+                {
+                    "feature": fname,
+                    "mean_coef": round(float(mean_coef), 6),
+                    "abs_coef": round(float(abs(mean_coef)), 6),
+                    "direction": "test_enriched" if mean_coef > 0.0 else "train_enriched",
+                }
+            )
+
+    return {
+        "n_splits": n_splits,
+        "train_rows": n_train,
+        "test_rows": n_test,
+        "oof_roc_auc": oof_auc,
+        "fold_roc_aucs": fold_aucs,
+        "shift_threshold_auc": 0.52,
+        "verdict": "shift_detected" if shift_detected else "indistinguishable",
+        "top_discriminating_features": top_features,
+    }
+
+
+def _evaluate_oov_mode(
+    train_texts: list[str],
+    test_texts: list[str],
+    *,
+    light_normalize: bool,
+) -> dict[str, Any]:
+    def _tokenize(text: str) -> list[str]:
+        if light_normalize:
+            return _LIGHT_WORD_RE.findall(text.lower())
+        return text.split()
+
+    train_vocab: set[str] = set()
+    for text in train_texts:
+        train_vocab.update(_tokenize(text))
+
+    test_counts: Counter[str] = Counter()
+    test_total_tokens = 0
+    rows_with_oov = 0
+    for text in test_texts:
+        toks = _tokenize(text)
+        test_total_tokens += len(toks)
+        test_counts.update(toks)
+        if any(tok not in train_vocab for tok in toks):
+            rows_with_oov += 1
+
+    oov_counts = Counter({tok: cnt for tok, cnt in test_counts.items() if tok not in train_vocab})
+    test_vocab_size = len(test_counts)
+    test_oov_types = len(oov_counts)
+    test_oov_occ = int(sum(oov_counts.values()))
+
+    result: dict[str, Any] = {
+        "train_vocab_size": len(train_vocab),
+        "test_vocab_size": test_vocab_size,
+        "test_oov_types": test_oov_types,
+        "test_type_oov_pct": round(float(test_oov_types / max(test_vocab_size, 1) * 100.0), 4),
+        "test_total_tokens": test_total_tokens,
+        "test_oov_token_occurrences": test_oov_occ,
+        "test_token_mass_oov_pct": round(float(test_oov_occ / max(test_total_tokens, 1) * 100.0), 4),
+        "test_rows_with_oov_pct": round(float(rows_with_oov / max(len(test_texts), 1) * 100.0), 4),
+        "top_frequent_oov_tokens": [
+            {"token": tok, "count": int(cnt)} for tok, cnt in oov_counts.most_common(15)
+        ],
+    }
+
+    if light_normalize and test_oov_types > 0:
+        len_2_5_alpha = sum(1 for tok in oov_counts if 2 <= len(tok) <= 5 and tok.isalpha())
+        vowelless_2_6 = sum(
+            1
+            for tok in oov_counts
+            if 2 <= len(tok) <= 6 and tok.isalpha() and not (set(tok) & _VOWELS)
+        )
+        digit_containing = sum(1 for tok in oov_counts if any(ch.isdigit() for ch in tok))
+        result["oov_perturbation_profile"] = {
+            "oov_types_len_2_5_alpha_pct": round(float(len_2_5_alpha / test_oov_types * 100.0), 4),
+            "oov_types_vowelless_2_6_pct": round(float(vowelless_2_6 / test_oov_types * 100.0), 4),
+            "oov_types_digit_containing_pct": round(
+                float(digit_containing / test_oov_types * 100.0), 4
+            ),
+        }
+
+    return result
+
+
+def compute_test_oov_audit(
+    train_comments: pd.Series,
+    test_comments: pd.Series,
+) -> dict[str, Any]:
+    """Compare unseen test vocabulary & token-mass OOV rates under raw vs light normalization."""
+    train_texts = train_comments.fillna("").astype(str).tolist()
+    test_texts = test_comments.fillna("").astype(str).tolist()
+
+    raw_stats = _evaluate_oov_mode(train_texts, test_texts, light_normalize=False)
+    norm_stats = _evaluate_oov_mode(train_texts, test_texts, light_normalize=True)
+
+    return {
+        "raw_whitespace": raw_stats,
+        "light_normalized": norm_stats,
+        "type_oov_reduction_pp": round(
+            float(raw_stats["test_type_oov_pct"] - norm_stats["test_type_oov_pct"]),
+            4,
+        ),
+        "token_mass_oov_reduction_pp": round(
+            float(raw_stats["test_token_mass_oov_pct"] - norm_stats["test_token_mass_oov_pct"]),
+            4,
+        ),
+    }
+
+
+def run_diversity_audit(
+    train_df: pd.DataFrame,
+    test_df: pd.DataFrame,
+    *,
+    n_splits: int = 3,
+    max_tfidf_features: int = 40_000,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Run adversarial validation and test vocabulary OOV audit across train and test."""
+    adversarial = compute_adversarial_validation(
+        train_df,
+        test_df,
+        n_splits=n_splits,
+        max_tfidf_features=max_tfidf_features,
+        seed=seed,
+    )
+    oov = compute_test_oov_audit(train_df[TEXT_COLUMN], test_df[TEXT_COLUMN])
+    return {
+        "dataset_sizes": {
+            "train_rows": len(train_df),
+            "test_rows": len(test_df),
+        },
+        "adversarial_validation": adversarial,
+        "oov_audit": oov,
     }

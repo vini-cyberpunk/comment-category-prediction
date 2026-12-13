@@ -1,4 +1,4 @@
-"""Independent Stage 2 Level-1 model trainers and CPU serving latency benchmark."""
+"""Independent Level-1 classical model trainers and CPU serving latency benchmark."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-import lightgbm as lgb
 import numpy as np
 import pandas as pd
 from catboost import CatBoostClassifier, Pool
@@ -20,6 +19,10 @@ from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.naive_bayes import ComplementNB
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
+from comment_category_prediction.compat import (
+    fit_lgbm_early_stopping,
+    make_logistic_regression,
+)
 from comment_category_prediction.config import VALID_LABELS
 from comment_category_prediction.features import (
     BASE_CATEGORICAL_COLUMNS,
@@ -175,7 +178,7 @@ def train_sparse_linear_fold(
         parts_tr.append(c_tr)
 
     x_tr_mat = csr_matrix(hstack(parts_tr).tocsr())
-    clf = LogisticRegression(
+    clf = make_logistic_regression(
         alpha=alpha,
         max_iter=300,
         tol=1e-3,
@@ -383,14 +386,14 @@ def train_lightgbm_fold(
             n_jobs=-1,
             verbose=-1,
         )
-        clf.fit(
+        return fit_lgbm_early_stopping(
+            clf,
             x_tr,
             y_train,
-            eval_X=x_va,
-            eval_y=y_val,
-            callbacks=[lgb.early_stopping(early_stopping_rounds, verbose=False)],
+            x_va,
+            y_val,
+            early_stopping_rounds=early_stopping_rounds,
         )
-        return clf
 
     used_device = device
     try:

@@ -9,7 +9,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from comment_category_prediction.config import CVConfig, Stage1Paths
+from comment_category_prediction.config import CVConfig, ForensicsPaths, Stage1Paths
 from comment_category_prediction.cv import build_cv_splits, verify_cv_invariants
 from comment_category_prediction.text_utils import compute_file_sha256
 
@@ -88,8 +88,9 @@ def test_verify_cv_invariants_catches_leakage_and_corruption() -> None:
 
 def test_locked_stage1_manifest_and_parquet_contract() -> None:
     """Verify persisted Stage 1 artifacts match locked checksums and invariants if present."""
+    assert Stage1Paths is ForensicsPaths
     root = Path(__file__).resolve().parents[1]
-    paths = Stage1Paths.from_root(root)
+    paths = ForensicsPaths.from_root(root)
     if not paths.folds_path.exists() or not paths.manifest_path.exists():
         pytest.skip("Stage 1 processed artifacts not generated in this environment.")
 

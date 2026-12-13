@@ -2,15 +2,22 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pandas as pd
 import pytest
 
+from comment_category_prediction.config import ForensicsPaths
 from comment_category_prediction.forensics import (
     analyze_duplicates_and_noise_floor,
+    compute_adversarial_validation,
     compute_categorical_psi_and_tvd,
     compute_numeric_psi,
+    compute_test_oov_audit,
+    run_diversity_audit,
 )
+from comment_category_prediction.forensics_cli import run_forensics_pipeline
 from comment_category_prediction.text_utils import (
     build_canonical_comment_keys,
     compute_perturbation_stats,
@@ -140,3 +147,71 @@ def test_perturbation_detector_flags_known_artifacts() -> None:
     assert stats["train"]["hapax_2_5_lower_pct"] > 0.0
     assert stats["train"]["space_shift_typo_pct"] > 0.0
     assert stats["test"]["double_comma_pct"] == pytest.approx(50.0)
+
+
+def _make_mini_frame(n: int, *, shift: bool = False) -> pd.DataFrame:
+    rng = np.random.default_rng(100 if shift else 42)
+    return pd.DataFrame(
+        {
+            "created_date": [f"2024-02-{(i % 20) + 1:02d} 12:00:00+00:00" for i in range(n)],
+            "post_id": [99 if shift else 72 for _ in range(n)],
+            "emoticon_1": rng.integers(0, 2, size=n),
+            "emoticon_2": np.zeros(n, dtype=np.int64),
+            "emoticon_3": np.zeros(n, dtype=np.int64),
+            "upvote": rng.integers(20, 40, size=n) if shift else rng.integers(0, 3, size=n),
+            "downvote": np.zeros(n, dtype=np.int64),
+            "if_1": np.full(n, 4 if shift else 0, dtype=np.int64),
+            "if_2": np.full(n, 10 if shift else 4, dtype=np.int64),
+            "race": ["black" if shift else np.nan for _ in range(n)],
+            "religion": ["none" if shift else np.nan for _ in range(n)],
+            "gender": ["male" if shift else np.nan for _ in range(n)],
+            "disability": [False] * n,
+            "comment": [
+                f"{'Shifted test vocabulary xkqp' if shift else 'Baseline train comment'} item {i}"
+                for i in range(n)
+            ],
+        }
+    )
+
+
+def test_adversarial_validation_and_oov_audit(tmp_path: Path) -> None:
+    tr_df = _make_mini_frame(40, shift=False)
+    tr_df["label"] = [i % 4 for i in range(len(tr_df))]
+    te_same = _make_mini_frame(30, shift=False)
+    te_shift = _make_mini_frame(30, shift=True)
+
+    same_adv = compute_adversarial_validation(tr_df, te_same, n_splits=3, max_tfidf_features=500)
+    assert 0.0 <= same_adv["oof_roc_auc"] <= 1.0
+    assert len(same_adv["fold_roc_aucs"]) == 3
+
+    shift_adv = compute_adversarial_validation(tr_df, te_shift, n_splits=3, max_tfidf_features=500)
+    assert shift_adv["oof_roc_auc"] > 0.90
+    assert shift_adv["verdict"] == "shift_detected"
+    assert len(shift_adv["top_discriminating_features"]) > 0
+
+    oov = compute_test_oov_audit(
+        pd.Series(["Hello world.", "Policy debate continues"]),
+        pd.Series(["HELLO, world..", "Policy xzqpq unknown"]),
+    )
+    assert oov["raw_whitespace"]["test_oov_types"] > oov["light_normalized"]["test_oov_types"]
+    assert oov["light_normalized"]["test_oov_types"] == 2
+    assert oov["light_normalized"]["oov_perturbation_profile"]["oov_types_len_2_5_alpha_pct"] == pytest.approx(50.0)
+    assert oov["light_normalized"]["oov_perturbation_profile"]["oov_types_vowelless_2_6_pct"] == pytest.approx(50.0)
+
+    div = run_diversity_audit(tr_df, te_shift, n_splits=3, max_tfidf_features=500)
+    assert div["dataset_sizes"] == {"train_rows": 40, "test_rows": 30}
+
+    # Test CLI mode='diversity' end-to-end on tiny synthetic raw CSVs
+    raw_dir = tmp_path / "data" / "raw"
+    raw_dir.mkdir(parents=True)
+    tr_df.to_csv(raw_dir / "train.csv", index=False)
+    te_shift.to_csv(raw_dir / "test.csv", index=False)
+    pd.DataFrame({"ID": np.arange(1, len(te_shift) + 1), "label": 0}).to_csv(
+        raw_dir / "Sample.csv", index=False
+    )
+
+    out = run_forensics_pipeline(tmp_path, mode="diversity")
+    f_paths = ForensicsPaths.from_root(tmp_path)
+    assert f_paths.diversity_path.exists()
+    assert not f_paths.forensics_path.exists()
+    assert "diversity" in out

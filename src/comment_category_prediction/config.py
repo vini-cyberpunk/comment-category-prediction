@@ -1,4 +1,4 @@
-"""Configuration constants and path/CV contracts for Stage 1."""
+"""Configuration constants and path/CV contracts."""
 
 from __future__ import annotations
 
@@ -55,8 +55,8 @@ SAMPLE_COLUMNS: tuple[str, ...] = ("ID", "label")
 
 
 @dataclass(frozen=True)
-class Stage1Paths:
-    """Resolved workspace paths for Stage 1 inputs and outputs."""
+class ForensicsPaths:
+    """Resolved workspace paths for raw data validation, forensics audits, and CV artifacts."""
 
     root: Path
     raw_dir: Path
@@ -67,12 +67,13 @@ class Stage1Paths:
     folds_path: Path
     artifacts_dir: Path
     forensics_path: Path
+    diversity_path: Path
     configs_dir: Path
     manifest_path: Path
 
     @classmethod
-    def from_root(cls, root: Path | str | None = None) -> Stage1Paths:
-        """Construct standard project paths relative to repository root."""
+    def from_root(cls, root: Path | str | None = None) -> ForensicsPaths:
+        """Construct forensics and CV paths relative to repository root."""
         base = Path(root).resolve() if root is not None else Path.cwd().resolve()
         raw_dir = base / "data" / "raw"
         processed_dir = base / "data" / "processed"
@@ -88,9 +89,14 @@ class Stage1Paths:
             folds_path=processed_dir / "train_folds.parquet",
             artifacts_dir=artifacts_dir,
             forensics_path=artifacts_dir / "forensics_summary.json",
+            diversity_path=artifacts_dir / "diversity_audit.json",
             configs_dir=configs_dir,
             manifest_path=configs_dir / "cv_manifest.json",
         )
+
+
+# Backward-compatible alias for already-executed notebooks/01_data_forensics_and_eda.ipynb.
+Stage1Paths = ForensicsPaths
 
 
 @dataclass(frozen=True)
@@ -107,8 +113,8 @@ class CVConfig:
 
 
 @dataclass(frozen=True)
-class Stage2Paths:
-    """Resolved workspace paths for Stage 2 inputs, checkpoints, and outputs."""
+class ClassicalPaths:
+    """Resolved workspace paths for classical ML checkpoints, OOF/test arrays, and summaries."""
 
     root: Path
     train_path: Path
@@ -120,17 +126,17 @@ class Stage2Paths:
     summary_path: Path
 
     @classmethod
-    def from_root(cls, root: Path | str | None = None) -> Stage2Paths:
-        """Construct standard Stage 2 project paths relative to repository root."""
+    def from_root(cls, root: Path | str | None = None) -> ClassicalPaths:
+        """Construct classical modeling paths relative to repository root."""
         base = Path(root).resolve() if root is not None else Path.cwd().resolve()
-        s1 = Stage1Paths.from_root(base)
+        fp = ForensicsPaths.from_root(base)
         artifacts_dir = base / "artifacts" / "stage2"
         return cls(
             root=base,
-            train_path=s1.train_path,
-            test_path=s1.test_path,
-            folds_path=s1.folds_path,
-            manifest_path=s1.manifest_path,
+            train_path=fp.train_path,
+            test_path=fp.test_path,
+            folds_path=fp.folds_path,
+            manifest_path=fp.manifest_path,
             artifacts_dir=artifacts_dir,
             checkpoints_dir=artifacts_dir / "checkpoints",
             summary_path=artifacts_dir / "classical_benchmark_summary.json",

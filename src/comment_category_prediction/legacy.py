@@ -11,9 +11,9 @@ from lightgbm import LGBMClassifier
 from numpy.typing import NDArray
 from sklearn.compose import ColumnTransformer
 from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.linear_model import LogisticRegression
 from sklearn.preprocessing import OneHotEncoder, RobustScaler, StandardScaler
 
+from comment_category_prediction.compat import make_logistic_regression
 from comment_category_prediction.config import VALID_LABELS
 from comment_category_prediction.metrics import evaluate_multiclass
 
@@ -168,7 +168,7 @@ def train_legacy_fold(
     mat_va_lr = prep_lr.transform(x_va)
     mat_te_lr = prep_lr.transform(x_te)
 
-    lr_model = LogisticRegression(
+    lr_model = make_logistic_regression(
         alpha=1.0 / 2.1544346900318834,
         max_iter=300,
         tol=1e-3,

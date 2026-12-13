@@ -1,14 +1,29 @@
-"""Fast unit tests for Stage 2 feature parity, fold isolation, calibration, and models."""
+"""Fast unit tests for classical feature parity, portability, isolation, and calibration."""
 
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
 import pytest
 
-from comment_category_prediction.config import Stage2Paths
+from comment_category_prediction.classical_cli import (
+    _parse_folds_arg,
+    _parse_models_arg,
+    _save_fold_checkpoint,
+    assemble_completed_model,
+)
+from comment_category_prediction.classical_models import (
+    benchmark_single_comment_latency,
+    build_gbdt_text_features_fold,
+    train_catboost_fold,
+    train_lightgbm_fold,
+    train_sparse_linear_fold,
+)
+from comment_category_prediction.compat import fit_lgbm_early_stopping, make_logistic_regression
+from comment_category_prediction.config import ClassicalPaths
 from comment_category_prediction.features import (
     BASE_CATEGORICAL_COLUMNS,
     BASE_NUMERIC_COLUMNS,
@@ -20,19 +35,6 @@ from comment_category_prediction.metrics import (
     evaluate_multiclass,
     nested_oof_multiplier_tuning,
     validate_probability_matrix,
-)
-from comment_category_prediction.stage2_cli import (
-    _parse_folds_arg,
-    _parse_models_arg,
-    _save_fold_checkpoint,
-    assemble_completed_model,
-)
-from comment_category_prediction.stage2_models import (
-    benchmark_single_comment_latency,
-    build_gbdt_text_features_fold,
-    train_catboost_fold,
-    train_lightgbm_fold,
-    train_sparse_linear_fold,
 )
 
 
@@ -124,7 +126,6 @@ def test_fold_safe_target_encoder_and_text_isolation() -> None:
     y_tr = df.loc[tr_mask, "label"].to_numpy(dtype=np.int64)
     g_tr = groups[tr_mask]
 
-    # Run fold encoders & text pipelines once
     te_a = SmoothedOOFTargetEncoder(smoothing_m=10.0, random_state=42)
     te_tr_a = te_a.fit_transform(b_tr, y_tr, g_tr)
     te_test_a = te_a.transform(base_test)
@@ -136,7 +137,6 @@ def test_fold_safe_target_encoder_and_text_isolation() -> None:
         b_tr, b_va_a, base_test, y_tr, g_tr, include_char_ngrams=True, seed=42
     )
 
-    # Mutate validation rows and targets heavily
     b_va_mut = b_va_a.copy()
     b_va_mut["comment_raw"] = "COMPLETELY MUTATED VALIDATION TEXT xyz"
     b_va_mut["post_id_cat"] = "999999"
@@ -176,7 +176,6 @@ def test_nested_oof_multiplier_leak_freedom_and_simplex() -> None:
     validate_probability_matrix(res_orig["tuned_oof_probs"])
     validate_probability_matrix(res_orig["tuned_test_probs"])
 
-    # Mutate all labels inside held-out fold 4; multipliers for fold 4 must remain identical
     y_mut = y.copy()
     y_mut[folds == 4] = 0
     res_mut = nested_oof_multiplier_tuning(y_mut, probs, folds, seed=42)
@@ -205,7 +204,57 @@ def test_probability_simplex_validation_errors() -> None:
         validate_probability_matrix(bad_neg)
 
 
-def test_stage2_trainers_and_latency_on_tiny_synthetic_data(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_compat_portability_helpers(monkeypatch: pytest.MonkeyPatch) -> None:
+    lr = make_logistic_regression(alpha=0.5, max_iter=50, tol=1e-3, solver="lbfgs", random_state=42)
+    assert lr.alpha == 0.5
+
+    # Simulate older sklearn LogisticRegression signature with C instead of alpha
+    captured_lr: dict[str, Any] = {}
+
+    class _LegacyLR:
+        def __init__(
+            self,
+            *,
+            C: float = 1.0,  # noqa: N803
+            max_iter: int = 100,
+            tol: float = 1e-4,
+            solver: str = "lbfgs",
+            class_weight: Any = None,
+            random_state: Any = None,
+        ) -> None:
+            captured_lr["C"] = C
+            captured_lr["max_iter"] = max_iter
+
+    monkeypatch.setattr("comment_category_prediction.compat.LogisticRegression", _LegacyLR)
+    make_logistic_regression(alpha=0.5, max_iter=120)
+    assert captured_lr["C"] == pytest.approx(2.0)
+    assert captured_lr["max_iter"] == 120
+
+    # Simulate older LightGBM .fit signature with eval_set instead of eval_X/eval_y
+    captured_lgbm: dict[str, Any] = {}
+
+    class _LegacyLGBM:
+        def fit(
+            self,
+            X: Any,  # noqa: N803
+            y: Any,
+            eval_set: Any = None,
+            callbacks: Any = None,
+        ) -> _LegacyLGBM:
+            captured_lgbm["eval_set"] = eval_set
+            captured_lgbm["callbacks"] = callbacks
+            return self
+
+    dummy_model: Any = _LegacyLGBM()
+    fit_lgbm_early_stopping(dummy_model, "xtr", "ytr", "xva", "yva", early_stopping_rounds=15)
+    assert captured_lgbm["eval_set"] == [("xva", "yva")]
+    assert len(captured_lgbm["callbacks"]) == 1
+
+
+def test_classical_trainers_and_latency_on_tiny_synthetic_data(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.chdir(tmp_path)
     train_df, folds, groups = _make_synthetic_dataset(80, seed=123)
     test_df, _, _ = _make_synthetic_dataset(20, seed=321)
@@ -222,7 +271,6 @@ def test_stage2_trainers_and_latency_on_tiny_synthetic_data(tmp_path: Path, monk
     b_tr = base_tr_all.loc[tr_mask]
     b_va = base_tr_all.loc[va_mask]
 
-    # Legacy fold
     leg_tr = prepare_legacy_frame(train_df)
     leg_te = prepare_legacy_frame(test_df)
     leg_out = train_legacy_fold(
@@ -238,7 +286,6 @@ def test_stage2_trainers_and_latency_on_tiny_synthetic_data(tmp_path: Path, monk
         validate_probability_matrix(va_p)
         validate_probability_matrix(te_p)
 
-    # Sparse linear + single-comment CPU latency check
     vp_lin, tp_lin, bundle, _ = train_sparse_linear_fold(b_tr, b_va, base_te_all, y_tr, g_tr)
     validate_probability_matrix(vp_lin)
     validate_probability_matrix(tp_lin)
@@ -246,7 +293,6 @@ def test_stage2_trainers_and_latency_on_tiny_synthetic_data(tmp_path: Path, monk
     assert latency["p50_ms"] > 0.0
     assert latency["p95_ms"] >= latency["p50_ms"]
 
-    # GBDT independent text features + LightGBM + CatBoost
     txt_feats = build_gbdt_text_features_fold(
         b_tr["comment_raw"], b_va["comment_raw"], base_te_all["comment_raw"], y_tr, g_tr
     )
@@ -266,7 +312,7 @@ def test_stage2_trainers_and_latency_on_tiny_synthetic_data(tmp_path: Path, monk
     assert not (tmp_path / "catboost_info").exists()
 
 
-def test_stage2_cli_parsers_and_resumable_assembly(tmp_path: Path) -> None:
+def test_classical_cli_parsers_and_resumable_assembly(tmp_path: Path) -> None:
     assert _parse_models_arg("all") == ["legacy", "linear_word", "linear", "lgbm", "catboost"]
     assert _parse_models_arg("catboost,linear") == ["linear", "catboost"]
     assert _parse_folds_arg("2,0,4", n_splits=5) == [0, 2, 4]
@@ -275,20 +321,18 @@ def test_stage2_cli_parsers_and_resumable_assembly(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="Invalid fold"):
         _parse_folds_arg("5", n_splits=5)
 
-    paths = Stage2Paths.from_root(tmp_path)
+    paths = ClassicalPaths.from_root(tmp_path)
     n_train, n_test, n_splits = 25, 10, 5
     y = np.array([i % 4 for i in range(n_train)], dtype=np.int64)
     folds = np.array([i % n_splits for i in range(n_train)], dtype=np.int64)
     perturbed = np.array([i % 3 == 0 for i in range(n_train)], dtype=bool)
 
-    # Incomplete folds return None cleanly
     ckpt0 = paths.checkpoints_dir / "sparse_linear" / "fold_0.npz"
     p_val = np.full((5, 4), 0.25, dtype=np.float64)
     p_te = np.full((n_test, 4), 0.25, dtype=np.float64)
     _save_fold_checkpoint(ckpt0, np.flatnonzero(folds == 0), p_val, p_te, {"fold": 0})
     assert assemble_completed_model(paths, "sparse_linear", y, folds, n_splits, n_test, perturbed) is None
 
-    # Complete remaining folds and assemble
     for k in range(1, n_splits):
         ckpt_k = paths.checkpoints_dir / "sparse_linear" / f"fold_{k}.npz"
         idx_k = np.flatnonzero(folds == k)
