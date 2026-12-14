@@ -22,6 +22,7 @@ from comment_category_prediction.dl_models import (
     compute_multimodal_loss,
     format_multimodal_text,
     iter_parameter_lr_map,
+    load_hf_backbone,
 )
 from comment_category_prediction.dl_train import (
     DistributedEnv,
@@ -597,3 +598,21 @@ def test_end_to_end_resumable_dl_pipeline_with_mock_encoder(
     )
     assert summary_cached is not None
     assert summary_cached["raw_argmax"] == disk_summary["raw_argmax"]
+
+
+def test_load_hf_backbone_casts_fp16_weights_to_float32(monkeypatch: pytest.MonkeyPatch) -> None:
+    fp16_backbone = _MockTransformerBackbone(vocab_size=64, hidden_size=32, n_layers=2).half()
+    assert all(p.dtype == torch.float16 for p in fp16_backbone.parameters())
+
+    def _fake_config(*_args: Any, **_kwargs: Any) -> SimpleNamespace:
+        return SimpleNamespace(hidden_size=32, output_hidden_states=False)
+
+    def _fake_model(*_args: Any, **_kwargs: Any) -> nn.Module:
+        return fp16_backbone
+
+    monkeypatch.setattr("comment_category_prediction.dl_models.AutoConfig.from_pretrained", _fake_config)
+    monkeypatch.setattr("comment_category_prediction.dl_models.AutoModel.from_pretrained", _fake_model)
+
+    loaded, hidden_size = load_hf_backbone("mock/fp16-hub-model")
+    assert hidden_size == 32
+    assert all(p.dtype == torch.float32 for p in loaded.parameters())

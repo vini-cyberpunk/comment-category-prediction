@@ -363,6 +363,7 @@ def load_hf_backbone(
         else:
             raise
 
+    model = model.float()
     hidden_size = int(getattr(model.config, "hidden_size", getattr(cfg, "hidden_size", 768)))
     return model, hidden_size
 
