@@ -30,6 +30,8 @@ _LAYER_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\.encoder\.layers\.(\d+)\."),
     re.compile(r"\.model\.layers\.(\d+)\."),
     re.compile(r"\.transformer\.layer\.(\d+)\."),
+    re.compile(r"\.transformer\.layers\.(\d+)\."),
+    re.compile(r"\.transformer_encoder\.(\d+)\."),
     re.compile(r"(?:^|\.)layers\.(\d+)\."),
 )
 _NO_DECAY_KEYWORDS = ("layernorm", "layer_norm", "rmsnorm", "rms_norm")
@@ -268,6 +270,10 @@ class GatedTabularEncoder(nn.Module):
         self.cat_embeddings = nn.ModuleList(
             [nn.Embedding(max(2, v_size), cat_emb_dim) for v_size in cat_vocab_sizes]
         )
+        with torch.no_grad():
+            for emb in self.cat_embeddings:
+                assert isinstance(emb, nn.Embedding)
+                emb.weight[0].zero_()
         in_dim = self.plr.output_dim + len(cat_vocab_sizes) * cat_emb_dim
         self.input_proj = nn.Sequential(
             nn.Linear(in_dim, tab_dim),

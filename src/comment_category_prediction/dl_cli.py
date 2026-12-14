@@ -37,6 +37,12 @@ def main() -> None:
     parser.add_argument("--grad-accum", type=int, default=2, help="Gradient accumulation steps.")
     parser.add_argument("--max-len", type=int, default=256, help="Maximum sequence length.")
     parser.add_argument(
+        "--truncation-mode",
+        choices=("head_tail", "right"),
+        default="head_tail",
+        help="Token truncation strategy when length exceeds --max-len (default: head_tail).",
+    )
+    parser.add_argument(
         "--eval-per-epoch",
         type=int,
         default=2,
@@ -49,7 +55,7 @@ def main() -> None:
         "--rdrop-alpha",
         type=float,
         default=0.0,
-        help="Symmetric KL R-Drop weight (0.0 disables second pass).",
+        help="Symmetric KL R-Drop weight (0.0 disables doubled-batch pass).",
     )
     parser.add_argument(
         "--logit-adj-tau",
@@ -70,6 +76,22 @@ def main() -> None:
         help="Optional HuggingFace attn_implementation override (auto|sdpa|eager|flash_attention_2).",
     )
     parser.add_argument(
+        "--gradient-checkpointing",
+        action="store_true",
+        help="Enable non-reentrant gradient checkpointing on the backbone to fit 355M-380M models on 15GB T4.",
+    )
+    parser.add_argument(
+        "--ddp-find-unused",
+        action="store_true",
+        help="Opt-in DDP find_unused_parameters=True escape hatch if remote backbones have unused weights.",
+    )
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=0,
+        help="Pre-flight smoke test: stop after N optimizer steps and skip writing fold checkpoints.",
+    )
+    parser.add_argument(
         "--overwrite",
         action="store_true",
         help="Re-run folds even if checkpoint .npz files already exist.",
@@ -86,6 +108,7 @@ def main() -> None:
         batch_size=args.batch_size,
         grad_accum=args.grad_accum,
         max_len=args.max_len,
+        truncation_mode=args.truncation_mode,
         eval_per_epoch=args.eval_per_epoch,
         backbone_lr=args.backbone_lr,
         head_lr=args.head_lr,
@@ -94,6 +117,9 @@ def main() -> None:
         logit_adj_tau=args.logit_adj_tau,
         precision=args.precision,
         attn_impl=args.attn_impl,
+        gradient_checkpointing=args.gradient_checkpointing,
+        ddp_find_unused=args.ddp_find_unused,
+        max_steps=args.max_steps,
         overwrite=args.overwrite,
         seed=args.seed,
     )

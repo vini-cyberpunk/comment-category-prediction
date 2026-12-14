@@ -10,6 +10,7 @@ import time
 from collections.abc import Callable
 from contextlib import nullcontext
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
 
@@ -23,6 +24,7 @@ from numpy.typing import NDArray
 from torch.nn.parallel import DistributedDataParallel
 from torch.utils.data import DataLoader, Dataset, DistributedSampler
 from transformers import AutoTokenizer, get_cosine_schedule_with_warmup
+from transformers import logging as hf_logging
 
 from comment_category_prediction.config import (
     TARGET_COLUMN,
@@ -46,6 +48,8 @@ from comment_category_prediction.metrics import (
 )
 from comment_category_prediction.schema import load_and_validate_raw_data
 from comment_category_prediction.text_utils import compute_file_sha256
+
+_TOKENIZE_CHUNK_SIZE = 16_384
 
 
 @dataclass(frozen=True)
@@ -123,6 +127,15 @@ def _make_grad_scaler(device: torch.device, *, enabled: bool) -> Any:
     if "device" in params:
         return torch.amp.GradScaler(device.type, enabled=enabled)
     return torch.amp.GradScaler(enabled=enabled)
+
+
+def _format_duration(seconds: float) -> str:
+    secs = max(0, round(seconds))
+    mins, rem_s = divmod(secs, 60)
+    hrs, rem_m = divmod(mins, 60)
+    if hrs > 0:
+        return f"{hrs:02d}:{rem_m:02d}:{rem_s:02d}"
+    return f"{rem_m:02d}:{rem_s:02d}"
 
 
 class MultimodalCommentDataset(Dataset[dict[str, Any]]):
@@ -298,12 +311,61 @@ def _gather_predictions(
     return deduplicate_indexed_predictions(cat_pos, cat_probs, expected_len)
 
 
-def _tokenize_texts(tokenizer: Any, texts: list[str], *, max_len: int) -> list[list[int]]:
+def truncate_token_ids(
+    token_ids: list[int],
+    *,
+    max_len: int,
+    mode: str = "head_tail",
+) -> list[int]:
+    """Truncate sequence using Head+Tail (2/3 head + 1/3 tail) or standard right truncation."""
+    if mode not in ("head_tail", "right"):
+        raise ValueError(f"Unsupported truncation mode '{mode}'. Expected 'head_tail' or 'right'.")
+    if max_len < 1:
+        raise ValueError(f"max_len must be >= 1, got {max_len}.")
+    if len(token_ids) <= max_len:
+        return token_ids
+    if mode == "right" or max_len < 3:
+        return token_ids[:max_len]
+    tail_len = max(1, max_len // 3)
+    head_len = max_len - tail_len
+    return token_ids[:head_len] + token_ids[-tail_len:]
+
+
+def _tokenize_texts(
+    tokenizer: Any,
+    texts: list[str],
+    *,
+    max_len: int,
+    truncation_mode: str = "head_tail",
+    chunk_size: int = _TOKENIZE_CHUNK_SIZE,
+) -> list[list[int]]:
+    if truncation_mode not in ("head_tail", "right"):
+        raise ValueError(
+            f"Unsupported truncation_mode '{truncation_mode}'. Expected 'head_tail' or 'right'."
+        )
     if not texts:
         return []
-    encoded = tokenizer(texts, truncation=True, max_length=max_len, padding=False)
-    ids = encoded["input_ids"]
-    return [[int(tok) for tok in seq] for seq in ids]
+
+    out: list[list[int]] = []
+    use_untruncated = truncation_mode == "head_tail"
+    logging_mod = cast(Any, hf_logging)
+    prev_verbosity = int(logging_mod.get_verbosity())
+    if use_untruncated:
+        logging_mod.set_verbosity_error()
+    try:
+        for start in range(0, len(texts), max(1, chunk_size)):
+            chunk = texts[start : start + max(1, chunk_size)]
+            if use_untruncated:
+                encoded = tokenizer(chunk, truncation=False, padding=False)
+            else:
+                encoded = tokenizer(chunk, truncation=True, max_length=max_len, padding=False)
+            for seq in encoded["input_ids"]:
+                int_seq = [int(tok) for tok in seq]
+                out.append(truncate_token_ids(int_seq, max_len=max_len, mode=truncation_mode))
+    finally:
+        if use_untruncated:
+            logging_mod.set_verbosity(prev_verbosity)
+    return out
 
 
 def _fold_ckpt_path(paths: DLPaths, run_name: str, fold_idx: int) -> Path:
@@ -336,6 +398,39 @@ def _freeze_unused_pooler(model: MultimodalTextTabularClassifier) -> None:
             p.requires_grad = False
 
 
+def enable_backbone_gradient_checkpointing(
+    model: MultimodalTextTabularClassifier,
+    *,
+    rank: int = 0,
+) -> bool:
+    """Enable non-reentrant gradient checkpointing on backbone when supported."""
+    cfg = getattr(model.backbone, "config", None)
+    if cfg is not None and getattr(cfg, "use_cache", None) is True:
+        cfg.use_cache = False
+
+    gc_fn = getattr(model.backbone, "gradient_checkpointing_enable", None)
+    if gc_fn is None:
+        if rank == 0:
+            print("[dl] warning: backbone does not expose gradient_checkpointing_enable; skipping.", flush=True)
+        return False
+
+    try:
+        gc_fn(gradient_checkpointing_kwargs={"use_reentrant": False})
+        return True
+    except TypeError:
+        try:
+            gc_fn()
+            return True
+        except (TypeError, ValueError, AttributeError, NotImplementedError) as exc:
+            if rank == 0:
+                print(f"[dl] warning: gradient checkpointing unsupported ({exc}); continuing without it.", flush=True)
+            return False
+    except (ValueError, AttributeError, NotImplementedError) as exc:
+        if rank == 0:
+            print(f"[dl] warning: gradient checkpointing unsupported ({exc}); continuing without it.", flush=True)
+        return False
+
+
 def train_dl_fold(
     *,
     fold_idx: int,
@@ -365,6 +460,9 @@ def train_dl_fold(
     logit_adj_tau: float = 0.0,
     precision: str = "auto",
     attn_impl: str = "auto",
+    gradient_checkpointing: bool = False,
+    ddp_find_unused: bool = False,
+    max_steps: int = 0,
     seed: int = 42,
 ) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, dict[str, Any]]:
     """Train one CV fold (single process or DDP) and return Rank-0 (val_probs, test_probs, meta)."""
@@ -385,6 +483,7 @@ def train_dl_fold(
     collator = DynamicPaddingCollator(pad_token_id=pad_token_id, max_len=max_len)
     num_workers = 2 if (env.device.type == "cuda" and len(train_ds) >= 1000) else 0
     pin_mem = env.device.type == "cuda"
+    persist = num_workers > 0
 
     tr_sampler: DistributedSampler[dict[str, Any]] | None = None
     va_sampler: DistributedSampler[dict[str, Any]] | None = None
@@ -420,6 +519,7 @@ def train_dl_fold(
         collate_fn=collator,
         num_workers=num_workers,
         pin_memory=pin_mem,
+        persistent_workers=persist,
     )
     val_loader: DataLoader[dict[str, Any]] = DataLoader(
         val_ds,
@@ -429,6 +529,7 @@ def train_dl_fold(
         collate_fn=collator,
         num_workers=num_workers,
         pin_memory=pin_mem,
+        persistent_workers=persist,
     )
     test_loader: DataLoader[dict[str, Any]] = DataLoader(
         test_ds,
@@ -438,6 +539,7 @@ def train_dl_fold(
         collate_fn=collator,
         num_workers=num_workers,
         pin_memory=pin_mem,
+        persistent_workers=persist,
     )
 
     resolved_backbone: str | nn.Module = backbone if isinstance(backbone, str) else backbone()
@@ -448,6 +550,9 @@ def train_dl_fold(
         attn_impl=attn_impl,
     )
     _freeze_unused_pooler(raw_model)
+    gc_active = False
+    if gradient_checkpointing:
+        gc_active = enable_backbone_gradient_checkpointing(raw_model, rank=env.rank)
     raw_model.to(env.device)
 
     train_model: nn.Module = raw_model
@@ -456,7 +561,7 @@ def train_dl_fold(
         train_model = DistributedDataParallel(
             raw_model,
             device_ids=device_ids,
-            find_unused_parameters=True,
+            find_unused_parameters=ddp_find_unused,
         )
 
     prec_name, amp_dtype, use_scaler = resolve_precision(precision, env.device)
@@ -488,8 +593,14 @@ def train_dl_fold(
     eff_evals = max(1, int(eval_per_epoch))
     eval_points = {max(1, round(n_batches * i / eff_evals)) for i in range(1, eff_evals + 1)}
 
-    checkpoint_dir.mkdir(parents=True, exist_ok=True)
-    best_weights_path = checkpoint_dir / f"tmp_fold_{fold_idx}_best.pt"
+    is_smoke_test = max_steps > 0
+    best_weights_path: Path | None = None
+    if not is_smoke_test:
+        checkpoint_dir.mkdir(parents=True, exist_ok=True)
+        best_weights_path = checkpoint_dir / f"tmp_fold_{fold_idx}_best.pt"
+
+    if env.device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(env.device)
 
     best_f1 = -1.0
     best_loss = float("inf")
@@ -497,6 +608,9 @@ def train_dl_fold(
     best_epoch = 0.0
     best_step = 0
     global_step = 0
+    skipped_scaler_steps = 0
+    step_durations: list[float] = []
+    step_t0 = time.perf_counter()
 
     for epoch_idx in range(epochs):
         if tr_sampler is not None:
@@ -527,12 +641,18 @@ def train_dl_fold(
                     dtype=amp_dtype,
                     enabled=amp_dtype is not None,
                 ):
-                    logits1 = train_model(input_ids, attention_mask, num_feats, cat_feats)
-                    logits2 = (
-                        train_model(input_ids, attention_mask, num_feats, cat_feats)
-                        if rdrop_alpha > 0.0
-                        else None
-                    )
+                    if rdrop_alpha > 0.0:
+                        comb_logits = train_model(
+                            torch.cat([input_ids, input_ids], dim=0),
+                            torch.cat([attention_mask, attention_mask], dim=0),
+                            torch.cat([num_feats, num_feats], dim=0),
+                            torch.cat([cat_feats, cat_feats], dim=0),
+                        )
+                        logits1, logits2 = comb_logits.chunk(2, dim=0)
+                    else:
+                        logits1 = train_model(input_ids, attention_mask, num_feats, cat_feats)
+                        logits2 = None
+
                     loss = compute_multimodal_loss(
                         logits1,
                         labels,
@@ -551,18 +671,28 @@ def train_dl_fold(
                 if use_scaler:
                     scaler.unscale_(optimizer)
                     torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
+                    scale_before = float(scaler.get_scale())
                     scaler.step(optimizer)
                     scaler.update()
+                    if scale_before <= float(scaler.get_scale()):
+                        scheduler.step()
+                    else:
+                        skipped_scaler_steps += 1
                 else:
                     torch.nn.utils.clip_grad_norm_(raw_model.parameters(), 1.0)
                     optimizer.step()
+                    scheduler.step()
                 optimizer.zero_grad(set_to_none=True)
-                scheduler.step()
                 global_step += 1
+                step_durations.append(time.perf_counter() - step_t0)
+                step_t0 = time.perf_counter()
 
-            if (batch_i + 1) in eval_points:
+            if is_smoke_test and global_step >= max_steps:
+                break
+
+            if not is_smoke_test and (batch_i + 1) in eval_points:
                 loc_pos, loc_probs = _predict_local_split(
-                    train_model,
+                    raw_model,
                     val_loader,
                     device=env.device,
                     amp_dtype=amp_dtype,
@@ -582,8 +712,17 @@ def train_dl_fold(
                         best_val_probs = val_probs.copy()
                         best_epoch = cur_ep
                         best_step = global_step
+                        assert best_weights_path is not None
                         torch.save(raw_model.state_dict(), best_weights_path)
+
+                    elapsed_s = time.perf_counter() - t0
+                    completed_batches = epoch_idx * n_batches + (batch_i + 1)
+                    total_batches = max(1, epochs * n_batches)
+                    frac = min(1.0, max(1e-6, completed_batches / float(total_batches)))
+                    eta_s = max(0.0, elapsed_s * (1.0 - frac) / frac)
+                    now_hms = datetime.now().strftime("%H:%M:%S")
                     print(
+                        f"[{now_hms} | {_format_duration(elapsed_s)} | ETA {_format_duration(eta_s)}] "
                         f"[dl] fold={fold_idx} ep={cur_ep:.2f} step={global_step} "
                         f"val_macro_f1={cur_f1:.4f} val_loss={cur_loss:.4f} "
                         f"best_f1={best_f1:.4f}",
@@ -591,14 +730,61 @@ def train_dl_fold(
                     )
                 train_model.train()
 
+        if is_smoke_test and global_step >= max_steps:
+            break
+
+    peak_vram_mb = (
+        round(float(torch.cuda.max_memory_allocated(env.device)) / (1024.0 * 1024.0), 1)
+        if env.device.type == "cuda"
+        else 0.0
+    )
+    sec_per_step = (
+        round(float(np.mean(step_durations)), 4)
+        if step_durations
+        else round((time.perf_counter() - t0) / max(1, global_step), 4)
+    )
+
+    if is_smoke_test:
+        loc_pos, loc_probs = _predict_local_split(
+            raw_model,
+            val_loader,
+            device=env.device,
+            amp_dtype=amp_dtype,
+        )
+        val_probs = _gather_predictions(loc_pos, loc_probs, len(val_ds), env)
+        smoke_f1 = float("nan")
+        if env.rank == 0 and val_probs is not None:
+            smoke_f1 = float(evaluate_multiclass(y_val, val_probs)["macro_f1"])
+            now_hms = datetime.now().strftime("%H:%M:%S")
+            print(
+                f"[{now_hms}] [dl] smoke_test fold={fold_idx} steps={global_step} "
+                f"sec/step={sec_per_step:.4f} peak_vram_mb={peak_vram_mb:.1f} "
+                f"gc={gc_active} val_macro_f1={smoke_f1:.4f} (checkpoints skipped)",
+                flush=True,
+            )
+        if env.is_distributed:
+            dist.barrier()
+        smoke_meta: dict[str, Any] = {
+            "smoke_test": True,
+            "steps_executed": global_step,
+            "sec_per_step": sec_per_step,
+            "peak_vram_mb": peak_vram_mb,
+            "gradient_checkpointing": gc_active,
+            "precision": prec_name,
+            "skipped_scaler_steps": skipped_scaler_steps,
+            "val_macro_f1": smoke_f1,
+        }
+        return None, None, smoke_meta
+
     if env.is_distributed:
         dist.barrier()
 
+    assert best_weights_path is not None
     state = torch.load(best_weights_path, map_location=env.device, weights_only=True)
     raw_model.load_state_dict(state)
 
     loc_te_pos, loc_te_probs = _predict_local_split(
-        train_model,
+        raw_model,
         test_loader,
         device=env.device,
         amp_dtype=amp_dtype,
@@ -612,6 +798,10 @@ def train_dl_fold(
 
     meta: dict[str, Any] = {
         "fit_seconds": round(float(time.perf_counter() - t0), 2),
+        "sec_per_step": sec_per_step,
+        "peak_vram_mb": peak_vram_mb,
+        "gradient_checkpointing": gc_active,
+        "skipped_scaler_steps": skipped_scaler_steps,
         "best_macro_f1": round(best_f1, 6),
         "best_log_loss": round(best_loss, 6),
         "best_epoch": best_epoch,
@@ -725,6 +915,7 @@ def run_dl_pipeline(
     batch_size: int = 16,
     grad_accum: int = 2,
     max_len: int = 256,
+    truncation_mode: str = "head_tail",
     eval_per_epoch: int = 2,
     backbone_lr: float = 2e-5,
     head_lr: float = 3e-4,
@@ -733,12 +924,20 @@ def run_dl_pipeline(
     logit_adj_tau: float = 0.0,
     precision: str = "auto",
     attn_impl: str = "auto",
+    gradient_checkpointing: bool = False,
+    ddp_find_unused: bool = False,
+    max_steps: int = 0,
     overwrite: bool = False,
     seed: int = 42,
     tokenizer_override: Any = None,
     backbone_factory: Callable[[], nn.Module] | None = None,
 ) -> dict[str, Any] | None:
     """Execute resumable 5-fold (or subset) multimodal DL training and assemble OOF/test."""
+    if truncation_mode not in ("head_tail", "right"):
+        raise ValueError(
+            f"Unsupported truncation_mode '{truncation_mode}'. Expected 'head_tail' or 'right'."
+        )
+
     os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
     env = init_distributed_env()
 
@@ -771,94 +970,132 @@ def run_dl_pipeline(
         y = train_df[TARGET_COLUMN].to_numpy(dtype=np.int64)
 
         base_train_all = extract_base_features(train_df)
-        base_test_all = extract_base_features(test_df)
 
-        tokenizer = (
-            tokenizer_override
-            if tokenizer_override is not None
-            else AutoTokenizer.from_pretrained(backbone, trust_remote_code=True)
+        all_selected_cached = (
+            max_steps == 0
+            and (not overwrite)
+            and all(_fold_ckpt_path(paths, run_name, k).exists() for k in selected_folds)
         )
-        raw_pad = getattr(tokenizer, "pad_token_id", None)
-        if raw_pad is None:
-            raw_pad = getattr(tokenizer, "eos_token_id", 0)
-        pad_token_id = int(raw_pad if raw_pad is not None else 0)
-
-        train_texts = format_multimodal_text(train_df)
-        test_texts = format_multimodal_text(test_df)
-        all_tr_ids = _tokenize_texts(tokenizer, train_texts, max_len=max_len)
-        te_ids = _tokenize_texts(tokenizer, test_texts, max_len=max_len)
-
-        backbone_source: str | Callable[[], nn.Module] = (
-            backbone_factory if backbone_factory is not None else backbone
-        )
-
-        if env.rank == 0:
-            print(
-                f"[dl] run={run_name} backbone={backbone} world_size={env.world_size} "
-                f"device={env.device} folds={selected_folds} max_len={max_len}",
-                flush=True,
+        if env.is_distributed:
+            cached_flag = torch.tensor(
+                [1 if all_selected_cached else 0], dtype=torch.int64, device=env.device
             )
+            dist.broadcast(cached_flag, src=0)
+            all_selected_cached = bool(int(cached_flag.item()))
 
-        for fold_idx in selected_folds:
-            ckpt_p = _fold_ckpt_path(paths, run_name, fold_idx)
-            skip_fold = ckpt_p.exists() and not overwrite
-            if env.is_distributed:
-                flag = torch.tensor([1 if skip_fold else 0], dtype=torch.int64, device=env.device)
-                dist.broadcast(flag, src=0)
-                skip_fold = bool(int(flag.item()))
-
-            if skip_fold:
-                if env.rank == 0:
-                    print(f"[dl] fold={fold_idx} skipped (cached)", flush=True)
-                continue
-
-            tr_mask = folds != fold_idx
-            va_mask = folds == fold_idx
-            tr_idx = np.flatnonzero(tr_mask)
-            va_idx = np.flatnonzero(va_mask).astype(np.int64)
-
-            val_probs, test_probs, meta = train_dl_fold(
-                fold_idx=fold_idx,
-                val_idx=va_idx,
-                base_train=base_train_all.loc[tr_mask],
-                base_val=base_train_all.loc[va_mask],
-                base_test=base_test_all,
-                tr_ids=[all_tr_ids[int(i)] for i in tr_idx],
-                va_ids=[all_tr_ids[int(i)] for i in va_idx],
-                te_ids=te_ids,
-                y_train=y[tr_mask],
-                y_val=y[va_mask],
-                groups_train=groups[tr_mask],
-                pad_token_id=pad_token_id,
-                backbone=backbone_source,
-                checkpoint_dir=paths.checkpoints_dir / run_name,
-                env=env,
-                epochs=epochs,
-                batch_size=batch_size,
-                grad_accum=grad_accum,
-                max_len=max_len,
-                eval_per_epoch=eval_per_epoch,
-                backbone_lr=backbone_lr,
-                head_lr=head_lr,
-                llrd=llrd,
-                rdrop_alpha=rdrop_alpha,
-                logit_adj_tau=logit_adj_tau,
-                precision=precision,
-                attn_impl=attn_impl,
-                seed=seed,
-            )
-
-            if env.rank == 0 and val_probs is not None and test_probs is not None:
-                _save_fold_checkpoint(ckpt_p, va_idx, val_probs, test_probs, meta)
+        if all_selected_cached:
+            if env.rank == 0:
                 print(
-                    f"[dl] saved {ckpt_p} | best_f1={meta['best_macro_f1']:.4f} "
-                    f"best_loss={meta['best_log_loss']:.4f} ({meta['fit_seconds']:.1f}s)",
+                    f"[dl] all selected folds {selected_folds} for '{run_name}' already cached; "
+                    "skipping tokenizer load and test feature extraction",
                     flush=True,
                 )
-            if env.is_distributed:
-                dist.barrier()
+        else:
+            base_test_all = extract_base_features(test_df)
 
-        if env.rank != 0:
+            tokenizer = (
+                tokenizer_override
+                if tokenizer_override is not None
+                else AutoTokenizer.from_pretrained(backbone, trust_remote_code=True)
+            )
+            raw_pad = getattr(tokenizer, "pad_token_id", None)
+            if raw_pad is None:
+                raw_pad = getattr(tokenizer, "eos_token_id", 0)
+            pad_token_id = int(raw_pad if raw_pad is not None else 0)
+
+            train_texts = format_multimodal_text(train_df)
+            test_texts = format_multimodal_text(test_df)
+            all_tr_ids = _tokenize_texts(
+                tokenizer,
+                train_texts,
+                max_len=max_len,
+                truncation_mode=truncation_mode,
+            )
+            te_ids = _tokenize_texts(
+                tokenizer,
+                test_texts,
+                max_len=max_len,
+                truncation_mode=truncation_mode,
+            )
+
+            backbone_source: str | Callable[[], nn.Module] = (
+                backbone_factory if backbone_factory is not None else backbone
+            )
+
+            if env.rank == 0:
+                print(
+                    f"[dl] run={run_name} backbone={backbone} world_size={env.world_size} "
+                    f"device={env.device} folds={selected_folds} max_len={max_len} "
+                    f"trunc={truncation_mode} gc={gradient_checkpointing} max_steps={max_steps}",
+                    flush=True,
+                )
+
+            for fold_idx in selected_folds:
+                ckpt_p = _fold_ckpt_path(paths, run_name, fold_idx)
+                skip_fold = (max_steps == 0) and ckpt_p.exists() and (not overwrite)
+                if env.is_distributed:
+                    flag = torch.tensor([1 if skip_fold else 0], dtype=torch.int64, device=env.device)
+                    dist.broadcast(flag, src=0)
+                    skip_fold = bool(int(flag.item()))
+
+                if skip_fold:
+                    if env.rank == 0:
+                        print(f"[dl] fold={fold_idx} skipped (cached)", flush=True)
+                    continue
+
+                tr_mask = folds != fold_idx
+                va_mask = folds == fold_idx
+                tr_idx = np.flatnonzero(tr_mask)
+                va_idx = np.flatnonzero(va_mask).astype(np.int64)
+
+                val_probs, test_probs, meta = train_dl_fold(
+                    fold_idx=fold_idx,
+                    val_idx=va_idx,
+                    base_train=base_train_all.loc[tr_mask],
+                    base_val=base_train_all.loc[va_mask],
+                    base_test=base_test_all,
+                    tr_ids=[all_tr_ids[int(i)] for i in tr_idx],
+                    va_ids=[all_tr_ids[int(i)] for i in va_idx],
+                    te_ids=te_ids,
+                    y_train=y[tr_mask],
+                    y_val=y[va_mask],
+                    groups_train=groups[tr_mask],
+                    pad_token_id=pad_token_id,
+                    backbone=backbone_source,
+                    checkpoint_dir=paths.checkpoints_dir / run_name,
+                    env=env,
+                    epochs=epochs,
+                    batch_size=batch_size,
+                    grad_accum=grad_accum,
+                    max_len=max_len,
+                    eval_per_epoch=eval_per_epoch,
+                    backbone_lr=backbone_lr,
+                    head_lr=head_lr,
+                    llrd=llrd,
+                    rdrop_alpha=rdrop_alpha,
+                    logit_adj_tau=logit_adj_tau,
+                    precision=precision,
+                    attn_impl=attn_impl,
+                    gradient_checkpointing=gradient_checkpointing,
+                    ddp_find_unused=ddp_find_unused,
+                    max_steps=max_steps,
+                    seed=seed,
+                )
+
+                if max_steps > 0:
+                    continue
+
+                if env.rank == 0 and val_probs is not None and test_probs is not None:
+                    _save_fold_checkpoint(ckpt_p, va_idx, val_probs, test_probs, meta)
+                    print(
+                        f"[dl] saved {ckpt_p} | best_f1={meta['best_macro_f1']:.4f} "
+                        f"best_loss={meta['best_log_loss']:.4f} ({meta['fit_seconds']:.1f}s)",
+                        flush=True,
+                    )
+                if env.is_distributed:
+                    dist.barrier()
+
+        if max_steps > 0 or env.rank != 0:
             return None
 
         perturbed_mask = (
@@ -873,6 +1110,7 @@ def run_dl_pipeline(
             "grad_accum": grad_accum,
             "world_size": env.world_size,
             "max_len": max_len,
+            "truncation_mode": truncation_mode,
             "eval_per_epoch": eval_per_epoch,
             "backbone_lr": backbone_lr,
             "head_lr": head_lr,
@@ -881,6 +1119,8 @@ def run_dl_pipeline(
             "logit_adj_tau": logit_adj_tau,
             "precision": precision,
             "attn_impl": attn_impl,
+            "gradient_checkpointing": gradient_checkpointing,
+            "ddp_find_unused": ddp_find_unused,
             "seed": seed,
         }
         return _assemble_dl_summary(

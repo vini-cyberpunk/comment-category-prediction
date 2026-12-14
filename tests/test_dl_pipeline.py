@@ -24,11 +24,16 @@ from comment_category_prediction.dl_models import (
     iter_parameter_lr_map,
 )
 from comment_category_prediction.dl_train import (
+    DistributedEnv,
     DynamicPaddingCollator,
     MultimodalCommentDataset,
+    _tokenize_texts,
     deduplicate_indexed_predictions,
+    enable_backbone_gradient_checkpointing,
     resolve_precision,
     run_dl_pipeline,
+    train_dl_fold,
+    truncate_token_ids,
 )
 from comment_category_prediction.features import extract_base_features
 from comment_category_prediction.metrics import validate_probability_matrix
@@ -93,8 +98,46 @@ class _MockTokenizer:
             toks = [1 + (sum(ord(ch) for ch in tok) % 120) for tok in text.split()]
             if not toks:
                 toks = [1]
-            seqs.append(toks[:max_length])
+            if truncation:
+                toks = toks[:max_length]
+            seqs.append(toks)
         return {"input_ids": seqs}
+
+
+class _MockTransformerEncoderStyleBackbone(nn.Module):
+    """Tiny offline mock using `.transformer_encoder.N.` and gradient_checkpointing_enable."""
+
+    def __init__(self, vocab_size: int = 128, hidden_size: int = 24, n_layers: int = 2) -> None:
+        super().__init__()
+        self.config = SimpleNamespace(
+            hidden_size=hidden_size,
+            num_hidden_layers=n_layers,
+            use_cache=True,
+        )
+        self.embeddings = nn.Embedding(vocab_size, hidden_size)
+        self.transformer_encoder = nn.ModuleList([_MockLayerBlock(hidden_size) for _ in range(n_layers)])
+        self.gc_kwargs_seen: dict[str, Any] | None = None
+
+    def gradient_checkpointing_enable(
+        self,
+        gradient_checkpointing_kwargs: dict[str, Any] | None = None,
+    ) -> None:
+        self.gc_kwargs_seen = gradient_checkpointing_kwargs
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        *,
+        output_hidden_states: bool = True,
+    ) -> SimpleNamespace:
+        _ = output_hidden_states
+        h = self.embeddings(input_ids) * attention_mask.unsqueeze(-1).to(dtype=torch.float32)
+        states: list[torch.Tensor] = [h]
+        for block in self.transformer_encoder:
+            h = block(h) * attention_mask.unsqueeze(-1).to(dtype=h.dtype)
+            states.append(h)
+        return SimpleNamespace(last_hidden_state=h, hidden_states=tuple(states))
 
 
 def _make_synthetic_raw_frames(
@@ -217,6 +260,10 @@ def test_multimodal_classifier_forward_backward_masking_and_losses() -> None:
         logits_b = model(input_ids_pad_mut, attention_mask, num_feats, cat_feats)
     assert torch.allclose(logits_a, logits_b, atol=1e-6)
 
+    # Verify <UNK> embedding row 0 is zero-initialized across all categorical tables
+    for emb in model.tabular_encoder.cat_embeddings:
+        assert torch.allclose(emb.weight[0], torch.zeros_like(emb.weight[0]))
+
     # Verify forward + backward pass with Logit-Adjusted CE + R-Drop
     model.train()
     logits1 = model(input_ids, attention_mask, num_feats, cat_feats)
@@ -284,6 +331,24 @@ def test_llrd_optimizer_param_groups_and_no_decay() -> None:
     assert lr_map["classifier.weight"][1] == pytest.approx(0.01)
     assert lr_map["backbone.encoder.layer.3.linear.weight"][1] == pytest.approx(0.01)
 
+    # Verify `.transformer_encoder.N.` naming pattern LLRD support
+    te_backbone = _MockTransformerEncoderStyleBackbone(vocab_size=64, hidden_size=24, n_layers=2)
+    te_model = MultimodalTextTabularClassifier(
+        te_backbone,
+        n_num_features=8,
+        cat_vocab_sizes=[3, 3],
+        num_classes=4,
+    )
+    te_lr = {
+        name: lr
+        for name, lr, _ in iter_parameter_lr_map(
+            te_model, backbone_lr=2e-5, head_lr=3e-4, llrd=0.8, weight_decay=0.01
+        )
+    }
+    assert te_lr["backbone.transformer_encoder.1.linear.weight"] == pytest.approx(2e-5)
+    assert te_lr["backbone.transformer_encoder.0.linear.weight"] == pytest.approx(2e-5 * 0.8)
+    assert te_lr["backbone.embeddings.weight"] == pytest.approx(2e-5 * (0.8**2))
+
 
 def test_ddp_indexed_gather_deduplication_and_collator() -> None:
     ds = MultimodalCommentDataset(
@@ -317,7 +382,112 @@ def test_ddp_indexed_gather_deduplication_and_collator() -> None:
     assert prec_name == "fp32" and amp_dtype is None and use_scaler is False
 
 
-def test_end_to_end_resumable_dl_pipeline_with_mock_encoder(tmp_path: Path) -> None:
+def test_head_tail_vs_right_truncation_and_chunked_tokenization() -> None:
+    seq = list(range(10, 40))  # len=30: 10..39
+    ht = truncate_token_ids(seq, max_len=15, mode="head_tail")
+    assert len(ht) == 15
+    assert ht == list(range(10, 20)) + list(range(35, 40))
+
+    rt = truncate_token_ids(seq, max_len=15, mode="right")
+    assert rt == list(range(10, 25))
+
+    tok = _MockTokenizer()
+    texts = [
+        "[META] if1=4 if2=10 post=72 [TEXT] " + " ".join(f"w{j}_{i}" for j in range(30))
+        for i in range(7)
+    ]
+    ht_seqs = _tokenize_texts(tok, texts, max_len=18, truncation_mode="head_tail", chunk_size=3)
+    rt_seqs = _tokenize_texts(tok, texts, max_len=18, truncation_mode="right", chunk_size=3)
+    full_seqs = tok(texts, truncation=False)["input_ids"]
+
+    assert len(ht_seqs) == len(texts)
+    for i in range(len(texts)):
+        assert len(ht_seqs[i]) == 18
+        assert len(rt_seqs[i]) == 18
+        # Head preserves opening [META] prefix; tail preserves final token of long text
+        assert ht_seqs[i][:12] == full_seqs[i][:12]
+        assert ht_seqs[i][-6:] == full_seqs[i][-6:]
+        assert rt_seqs[i] == full_seqs[i][:18]
+
+
+def test_rdrop_doubled_batch_gradient_checkpointing_and_max_steps_smoke(tmp_path: Path) -> None:
+    train_df, test_df, _ = _make_synthetic_raw_frames(32, 10, seed=55)
+    base_tr = extract_base_features(train_df.iloc[:24])
+    base_va = extract_base_features(train_df.iloc[24:])
+    base_te = extract_base_features(test_df)
+    y_tr = train_df.iloc[:24]["label"].to_numpy(dtype=np.int64)
+    y_va = train_df.iloc[24:]["label"].to_numpy(dtype=np.int64)
+    g_tr = np.array([f"g_{i}" for i in range(24)])
+
+    tok = _MockTokenizer()
+    tr_ids = _tokenize_texts(tok, format_multimodal_text(train_df.iloc[:24]), max_len=24)
+    va_ids = _tokenize_texts(tok, format_multimodal_text(train_df.iloc[24:]), max_len=24)
+    te_ids = _tokenize_texts(tok, format_multimodal_text(test_df), max_len=24)
+
+    # Check gradient checkpointing fallback safely on plain mock without method
+    no_gc_model = MultimodalTextTabularClassifier(
+        _MockTransformerBackbone(vocab_size=128, hidden_size=24, n_layers=2),
+        n_num_features=10,
+        cat_vocab_sizes=[3],
+    )
+    assert enable_backbone_gradient_checkpointing(no_gc_model, rank=0) is False
+
+    created_backbones: list[_MockTransformerEncoderStyleBackbone] = []
+
+    def _make_gc_backbone() -> nn.Module:
+        bb = _MockTransformerEncoderStyleBackbone(vocab_size=128, hidden_size=24, n_layers=2)
+        created_backbones.append(bb)
+        return bb
+
+    ckpt_dir = tmp_path / "smoke_ckpts"
+    env = DistributedEnv(
+        is_distributed=False,
+        rank=0,
+        local_rank=0,
+        world_size=1,
+        device=torch.device("cpu"),
+        initialized_by_us=False,
+    )
+    val_p, test_p, meta = train_dl_fold(
+        fold_idx=0,
+        val_idx=np.arange(24, 32, dtype=np.int64),
+        base_train=base_tr,
+        base_val=base_va,
+        base_test=base_te,
+        tr_ids=tr_ids,
+        va_ids=va_ids,
+        te_ids=te_ids,
+        y_train=y_tr,
+        y_val=y_va,
+        groups_train=g_tr,
+        pad_token_id=0,
+        backbone=_make_gc_backbone,
+        checkpoint_dir=ckpt_dir,
+        env=env,
+        epochs=2,
+        batch_size=4,
+        grad_accum=2,
+        max_len=24,
+        eval_per_epoch=1,
+        rdrop_alpha=0.2,
+        gradient_checkpointing=True,
+        max_steps=2,
+        seed=42,
+    )
+    assert val_p is None and test_p is None
+    assert meta["smoke_test"] is True
+    assert meta["steps_executed"] == 2
+    assert meta["gradient_checkpointing"] is True
+    assert meta["sec_per_step"] >= 0.0
+    assert created_backbones[0].gc_kwargs_seen == {"use_reentrant": False}
+    assert created_backbones[0].config.use_cache is False
+    assert not ckpt_dir.exists() or not list(ckpt_dir.glob("*"))
+
+
+def test_end_to_end_resumable_dl_pipeline_with_mock_encoder(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     train_df, test_df, sample_df = _make_synthetic_raw_frames(40, 13, seed=99)
     f_paths = ForensicsPaths.from_root(tmp_path)
     dl_paths = DLPaths.from_root(tmp_path)
@@ -334,6 +504,25 @@ def test_end_to_end_resumable_dl_pipeline_with_mock_encoder(tmp_path: Path) -> N
 
     def _make_backbone() -> nn.Module:
         return _MockTransformerBackbone(vocab_size=128, hidden_size=32, n_layers=4)
+
+    # Pre-flight smoke test via run_dl_pipeline must never write checkpoints or summary
+    smoke = run_dl_pipeline(
+        tmp_path,
+        backbone="mock/tiny-encoder",
+        run_name="mock_mm",
+        folds_arg="0",
+        epochs=1,
+        batch_size=8,
+        grad_accum=1,
+        max_len=24,
+        max_steps=2,
+        seed=42,
+        tokenizer_override=tok,
+        backbone_factory=_make_backbone,
+    )
+    assert smoke is None
+    assert not (dl_paths.checkpoints_dir / "mock_mm" / "fold_0.npz").exists()
+    assert not (dl_paths.artifacts_dir / "mock_mm_summary.json").exists()
 
     # First run only fold 0 -> checkpoint written, full summary deferred
     partial = run_dl_pipeline(
@@ -391,3 +580,20 @@ def test_end_to_end_resumable_dl_pipeline_with_mock_encoder(tmp_path: Path) -> N
     assert "raw_argmax" in disk_summary and "nested_tuned" in disk_summary
     assert "clean" in disk_summary["perturbation_slices"]
     assert "perturbed" in disk_summary["perturbation_slices"]
+
+    # Fast cached-fold assembly: must succeed without loading AutoTokenizer or tokenizing texts
+    def _forbid(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("Cached-fold fast assembly must not invoke tokenizer or text formatting.")
+
+    monkeypatch.setattr("comment_category_prediction.dl_train.AutoTokenizer.from_pretrained", _forbid)
+    monkeypatch.setattr("comment_category_prediction.dl_train.format_multimodal_text", _forbid)
+    summary_cached = run_dl_pipeline(
+        tmp_path,
+        backbone="nonexistent/should-never-download",
+        run_name="mock_mm",
+        folds_arg="0,1",
+        overwrite=False,
+        seed=42,
+    )
+    assert summary_cached is not None
+    assert summary_cached["raw_argmax"] == disk_summary["raw_argmax"]
