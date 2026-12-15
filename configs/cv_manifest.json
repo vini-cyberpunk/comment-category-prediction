@@ -1,0 +1,71 @@
+{
+  "contract_version": "1.0.0",
+  "strategy": "StratifiedGroupKFold",
+  "n_splits": 5,
+  "random_state": 42,
+  "group_key": "canonical_comment_hash",
+  "stratify_target": "label",
+  "denoise_long_singletons": true,
+  "post_id_policy": "Retain post_id as an in-distribution site feature across folds (100% of test rows share train post_ids and top-2 post_ids span >55% of data); compute any target-derived encodings strictly out-of-fold inside each CV training split.",
+  "primary_metric": "macro_f1",
+  "folds_artifact_relpath": "data/processed/train_folds.parquet",
+  "verification": {
+    "n_rows": 198000,
+    "n_splits": 5,
+    "unique_canonical_groups": 197416,
+    "unique_norm_groups": 197547,
+    "unique_exact_groups": 197843,
+    "cross_fold_leakage_counts": {
+      "exact_comment_hash": 0,
+      "norm_comment_hash": 0,
+      "canonical_comment_hash": 0
+    },
+    "per_fold_totals": {
+      "0": 39600,
+      "1": 39600,
+      "2": 39600,
+      "3": 39600,
+      "4": 39600
+    },
+    "per_fold_class_counts": {
+      "0": {
+        "0": 22834,
+        "1": 3184,
+        "2": 12488,
+        "3": 1094
+      },
+      "1": {
+        "0": 22835,
+        "1": 3183,
+        "2": 12488,
+        "3": 1094
+      },
+      "2": {
+        "0": 22835,
+        "1": 3184,
+        "2": 12488,
+        "3": 1093
+      },
+      "3": {
+        "0": 22835,
+        "1": 3183,
+        "2": 12488,
+        "3": 1094
+      },
+      "4": {
+        "0": 22834,
+        "1": 3184,
+        "2": 12488,
+        "3": 1094
+      }
+    },
+    "max_relative_class_count_deviation_pct": 0.0731,
+    "max_top5_post_id_share_diff_pp": 0.5424
+  },
+  "checksums_sha256": {
+    "train_csv": "fe9a1e5aac7d75503c62196acd233ef5b4afcc67b8eced97475606ebe6fab01c",
+    "test_csv": "36db9d77f361bd26be9f6d781870309b3d406f857ae2a5aded75cb8af62ef308",
+    "sample_csv": "84282e25b628f41ad39a6498e2749d8d9d976818440ef4ec740623ebfe5b2d80",
+    "train_folds_parquet": "77f9f55d701b764cc296131011df8e89257594a010e3e2dee82cd8c3231758a7"
+  }
+}

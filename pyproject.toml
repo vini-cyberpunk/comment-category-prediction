@@ -1,0 +1,101 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "comment-category-prediction"
+version = "0.1.0"
+description = "Modular, leak-free ML pipeline for multi-class comment category prediction."
+readme = "README.md"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "catboost>=1.2.10",
+    "joblib>=1.4.0",
+    "lightgbm>=4.7.0",
+    "matplotlib>=3.9.0",
+    "numpy>=1.26.0",
+    "pandas>=2.2.0",
+    "pyarrow>=17.0.0",
+    "pyyaml>=6.0.0",
+    "scikit-learn>=1.5.0",
+    "scipy>=1.13.0",
+    "seaborn>=0.13.0",
+    "xgboost>=2.1.0",
+]
+
+[dependency-groups]
+dev = [
+    "ipykernel>=6.29.0",
+    "jupyter>=1.1.0",
+    "mypy>=1.11.0",
+    "nbclient>=0.10.0",
+    "nbconvert>=7.16.0",
+    "nbformat>=5.10.0",
+    "pandas-stubs>=2.2.0",
+    "pytest>=8.3.0",
+    "ruff>=0.6.0",
+    "types-PyYAML>=6.0.12",
+]
+
+[project.optional-dependencies]
+dl = [
+    "torch>=2.4.0",
+    "transformers>=4.48.0",
+    "sentencepiece>=0.2.0",
+]
+serving = [
+    "fastapi>=0.115.0",
+    "httpx>=0.27.0",
+    "pydantic>=2.9.0",
+    "streamlit>=1.39.0",
+    "uvicorn[standard]>=0.31.0",
+]
+
+[project.scripts]
+ccp-forensics = "comment_category_prediction.forensics_cli:main"
+ccp-train-classical = "comment_category_prediction.classical_cli:main"
+ccp-stack-classical = "comment_category_prediction.stacking_cli:main"
+ccp-stack-multimodal = "comment_category_prediction.stacking_cli:main_multimodal"
+ccp-train-dl = "comment_category_prediction.dl_cli:main"
+ccp-error-analysis = "comment_category_prediction.error_analysis_cli:main"
+ccp-export-serving-bundle = "comment_category_prediction.serving:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/comment_category_prediction"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+extend-exclude = ["notebooks/archive"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "W", "B", "UP", "N", "SIM", "RUF"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unused_configs = true
+mypy_path = "src"
+packages = ["comment_category_prediction"]
+
+[[tool.mypy.overrides]]
+module = [
+    "scipy.*",
+    "sklearn.*",
+    "matplotlib.*",
+    "pyarrow.*",
+    "lightgbm.*",
+    "catboost.*",
+    "xgboost.*",
+    "joblib.*",
+    "torch.*",
+    "transformers.*",
+]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+addopts = "-q"
