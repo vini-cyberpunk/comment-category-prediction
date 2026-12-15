@@ -8,22 +8,28 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
+from scipy.optimize import check_grad
 
 from comment_category_prediction.config import (
     SAMPLE_COLUMNS,
     VALID_LABELS,
     ClassicalPaths,
     CVConfig,
+    DLPaths,
     ForensicsPaths,
 )
 from comment_category_prediction.cv import build_cv_splits, save_cv_artifacts
 from comment_category_prediction.features import extract_base_features
 from comment_category_prediction.metrics import validate_probability_matrix
 from comment_category_prediction.stacking import (
+    _row_centered_logodds,
+    _temp_blend_loss_and_grad,
     build_stacking_meta_features,
     discover_available_models,
+    fit_oof_temp_scaled_blend,
     resolve_stack_models,
     run_classical_stacking,
+    run_multimodal_stacking,
 )
 
 
@@ -210,3 +216,143 @@ def test_end_to_end_stacking_and_submission_validation(tmp_path: Path) -> None:
         seed=42,
     )
     assert summary3["models_included"] == ["catboost_text", "sparse_linear", "xgboost"]
+
+
+def test_temp_blend_gradient_and_fold_calibration() -> None:
+    rng = np.random.default_rng(7)
+    n_rows = 40
+    y = np.arange(n_rows, dtype=np.int64) % 4
+    p1, te1 = _make_synthetic_probs(y, 12, signal_strength=1.5, seed=11)
+    p2, te2 = _make_synthetic_probs(y, 12, signal_strength=2.1, seed=12)
+
+    z_tr = np.stack([_row_centered_logodds(p1), _row_centered_logodds(p2)], axis=0)
+    row_idx = np.arange(n_rows, dtype=np.int64)
+    theta0 = np.array([1.15, 0.85, 0.4, -0.3], dtype=np.float64) + rng.normal(0.0, 0.01, size=4)
+
+    grad_err = check_grad(
+        lambda th: _temp_blend_loss_and_grad(th, z_tr, y, row_idx)[0],
+        lambda th: _temp_blend_loss_and_grad(th, z_tr, y, row_idx)[1],
+        theta0,
+    )
+    assert grad_err < 1e-5
+
+    folds = np.arange(n_rows, dtype=np.int64) % 5
+    oof_tb, test_tb, fold_meta = fit_oof_temp_scaled_blend(
+        {"m1": p1, "m2": p2},
+        {"m1": te1, "m2": te2},
+        y,
+        folds,
+        temp_bounds=(0.5, 2.5),
+    )
+    assert oof_tb.shape == (n_rows, 4)
+    assert test_tb.shape == (12, 4)
+    validate_probability_matrix(oof_tb, n_classes=4)
+    validate_probability_matrix(test_tb, n_classes=4)
+    for f_info in fold_meta.values():
+        for temp in f_info["temperatures"].values():
+            assert 0.5 <= float(temp) <= 2.5
+        weights = list(f_info["weights"].values())
+        assert abs(sum(weights) - 1.0) < 1e-4
+
+
+def test_multimodal_stacking_end_to_end_and_fallback(tmp_path: Path) -> None:
+    train_df, test_df = _make_synthetic_repo(tmp_path, n_train=80, n_test=20)
+    y = train_df["label"].to_numpy(dtype=np.int64)
+
+    base_tr = extract_base_features(train_df)
+    meta_f32, _ = build_stacking_meta_features(
+        {"ultrabert_150m_mm": _make_synthetic_probs(y, 20, signal_strength=2.0, seed=1)[0]},
+        base_tr,
+        dtype=np.float32,
+    )
+    assert meta_f32.dtype == np.float32
+
+    c_paths = ClassicalPaths.from_root(tmp_path)
+    dl_paths = DLPaths.from_root(tmp_path)
+    c_paths.artifacts_dir.mkdir(parents=True, exist_ok=True)
+    dl_paths.artifacts_dir.mkdir(parents=True, exist_ok=True)
+
+    dl_specs = {"ultrabert_150m_mm": 2.4, "deberta_v3_base_mm": 2.1}
+    classical_l1 = {"sparse_linear": 1.3, "xgboost": 1.8}
+
+    for idx, (name, sig) in enumerate(dl_specs.items()):
+        oof_p, te_p = _make_synthetic_probs(y, len(test_df), signal_strength=sig, seed=100 + idx)
+        np.save(dl_paths.artifacts_dir / f"{name}_oof.npy", oof_p)
+        np.save(dl_paths.artifacts_dir / f"{name}_test.npy", te_p)
+
+    for idx, (name, sig) in enumerate(classical_l1.items()):
+        oof_p, te_p = _make_synthetic_probs(y, len(test_df), signal_strength=sig, seed=200 + idx)
+        np.save(c_paths.artifacts_dir / f"{name}_oof.npy", oof_p)
+        np.save(c_paths.artifacts_dir / f"{name}_test.npy", te_p)
+
+    # Save synthetic classical_stack arrays to verify temp_blend consumes [DL + classical_stack]
+    cs_oof, cs_te = _make_synthetic_probs(y, len(test_df), signal_strength=2.0, seed=250)
+    np.save(c_paths.stack_oof_path, cs_oof)
+    np.save(c_paths.stack_test_path, cs_te)
+    assert c_paths.stack_oof_path.exists()
+
+    sub_rel = Path("submissions/grand_stack.csv")
+    summary = run_multimodal_stacking(
+        tmp_path,
+        dl_models="auto",
+        classical_models="auto",
+        alpha_grid=(1.0, 10.0),
+        export_submission=sub_rel,
+        seed=42,
+    )
+    assert dl_paths.grand_oof_path.exists()
+    assert dl_paths.grand_test_path.exists()
+    assert dl_paths.grand_summary_path.exists()
+    assert (tmp_path / sub_rel).exists()
+
+    grand_oof = np.load(dl_paths.grand_oof_path)
+    grand_test = np.load(dl_paths.grand_test_path)
+    assert grand_oof.shape == (len(train_df), 4)
+    assert grand_test.shape == (len(test_df), 4)
+    validate_probability_matrix(grand_oof, n_classes=4)
+    validate_probability_matrix(grand_test, n_classes=4)
+
+    assert summary["dl_models_included"] == ["ultrabert_150m_mm", "deberta_v3_base_mm"]
+    assert summary["classical_level1_models_included"] == ["sparse_linear", "xgboost"]
+    assert summary["temp_blend_models_included"] == [
+        "ultrabert_150m_mm",
+        "deberta_v3_base_mm",
+        "classical_stack",
+    ]
+    assert summary["logreg_all_models_included"] == [
+        "ultrabert_150m_mm",
+        "deberta_v3_base_mm",
+        "sparse_linear",
+        "xgboost",
+    ]
+    assert summary["oracle_upper_bound"]["n_models"] == 4
+    assert summary["hybrid_weights"] == {"logreg_all": 0.65, "temp_blend": 0.35}
+    assert summary["submission"]["rows"] == len(test_df)
+    assert summary["submission"]["used_consensus_multipliers"] is False
+
+    # Re-running must never self-ingest grand_ensemble arrays
+    summary2 = run_multimodal_stacking(
+        tmp_path,
+        dl_models="auto",
+        classical_models="auto",
+        alpha_grid=(1.0,),
+        seed=42,
+    )
+    assert summary2["dl_models_included"] == ["ultrabert_150m_mm", "deberta_v3_base_mm"]
+
+    # Removing classical_stack falls back cleanly to DL + classical Level-1 models in temp_blend
+    c_paths.stack_oof_path.unlink()
+    c_paths.stack_test_path.unlink()
+    summary_fb = run_multimodal_stacking(
+        tmp_path,
+        dl_models="auto",
+        classical_models="auto",
+        alpha_grid=(1.0,),
+        seed=42,
+    )
+    assert summary_fb["temp_blend_models_included"] == [
+        "ultrabert_150m_mm",
+        "deberta_v3_base_mm",
+        "sparse_linear",
+        "xgboost",
+    ]

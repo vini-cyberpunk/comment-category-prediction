@@ -161,6 +161,9 @@ class DLPaths:
     manifest_path: Path
     artifacts_dir: Path
     checkpoints_dir: Path
+    grand_oof_path: Path
+    grand_test_path: Path
+    grand_summary_path: Path
 
     @classmethod
     def from_root(cls, root: Path | str | None = None) -> DLPaths:
@@ -177,4 +180,7 @@ class DLPaths:
             manifest_path=fp.manifest_path,
             artifacts_dir=artifacts_dir,
             checkpoints_dir=artifacts_dir / "checkpoints",
+            grand_oof_path=artifacts_dir / "grand_ensemble_oof.npy",
+            grand_test_path=artifacts_dir / "grand_ensemble_test.npy",
+            grand_summary_path=artifacts_dir / "grand_ensemble_summary.json",
         )

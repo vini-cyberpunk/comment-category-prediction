@@ -15,6 +15,7 @@ from comment_category_prediction.error_analysis import (
     compute_calibration_metrics,
     compute_confusion_pair_attribution,
     compute_cross_family_disagreement,
+    compute_identity_fairness_audit,
     compute_identity_subgroup_diagnostics,
     compute_length_perturbation_and_calibration_slices,
     compute_regime_diagnostics,
@@ -223,3 +224,69 @@ def test_error_analysis_cli_end_to_end(tmp_path: Path) -> None:
     assert custom_out.exists()
     assert single_report["primary_model"] == "transformer"
     assert "cross_family_disagreement" not in single_report
+    assert "identity_fairness_audit" in single_report
+
+
+def test_identity_fairness_audit_fpr_fnr_and_threshold() -> None:
+    df, folds, model_probs = _make_synthetic_error_data(n=500)
+    # Inject a rare subgroup (< 50 rows) to verify deterministic min_subgroup_rows filtering
+    df = df.copy()
+    df.loc[:4, "religion"] = "rare_creed"
+
+    base_df = extract_base_features(df)
+    probs = model_probs["lightgbm"]
+    preds = probs.argmax(axis=1).astype(np.int64)
+    y_true = df["label"].to_numpy(dtype=np.int64)
+
+    audit = compute_identity_fairness_audit(
+        y_true,
+        probs,
+        preds,
+        base_df,
+        df,
+        min_subgroup_rows=50,
+    )
+    assert set(audit.keys()) == {"race", "religion", "gender", "disability", "identity_presence"}
+    assert "rare_creed" not in audit["religion"]
+    for attr_dict in audit.values():
+        for stats in attr_dict.values():
+            assert stats["n_rows"] >= 50
+            assert set(stats.keys()) >= {
+                "n_rows",
+                "macro_f1",
+                "accuracy",
+                "log_loss",
+                "error_rate_pct",
+                "fpr_class_1",
+                "fnr_class_1",
+            }
+            assert 0.0 <= stats["fpr_class_1"] <= 1.0
+            assert 0.0 <= stats["fnr_class_1"] <= 1.0
+
+    # Verify disability True/False both appear when n >= 50
+    assert set(audit["disability"].keys()) == {"True", "False"}
+    # Verify exact FPR and FNR calculation on the "False" disability slice
+    mask_false = ~df["disability"].to_numpy(dtype=bool)
+    y_sub = y_true[mask_false]
+    p_sub = preds[mask_false]
+    expected_fpr_c1 = float(((y_sub != 1) & (p_sub == 1)).sum() / (y_sub != 1).sum())
+    expected_fnr_c1 = float(((y_sub == 1) & (p_sub != 1)).sum() / (y_sub == 1).sum())
+    assert audit["disability"]["False"]["fpr_class_1"] == pytest.approx(expected_fpr_c1, abs=1e-5)
+    assert audit["disability"]["False"]["fnr_class_1"] == pytest.approx(expected_fnr_c1, abs=1e-5)
+
+    # Verify identity_presence covers both any_identity_tag and no_identity_tag
+    assert set(audit["identity_presence"].keys()) == {"any_identity_tag", "no_identity_tag"}
+    n_any = int((base_df["any_identity_tag"].to_numpy(dtype=np.float64) > 0.5).sum())
+    assert audit["identity_presence"]["any_identity_tag"]["n_rows"] == n_any
+    assert audit["identity_presence"]["no_identity_tag"]["n_rows"] == len(df) - n_any
+
+    # Verify run_error_analysis includes identity_fairness_audit
+    full_report = run_error_analysis(
+        df,
+        folds,
+        model_probs,
+        decision_mode="raw",
+        max_exemplars=2,
+    )
+    assert "identity_fairness_audit" in full_report
+    assert "identity_presence" in full_report["identity_fairness_audit"]

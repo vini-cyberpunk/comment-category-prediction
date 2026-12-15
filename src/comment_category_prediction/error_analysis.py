@@ -239,6 +239,49 @@ def compute_regime_diagnostics(
     }
 
 
+def _build_identity_attr_series(
+    base_df: pd.DataFrame,
+    train_df: pd.DataFrame,
+) -> dict[str, pd.Series]:
+    attr_series: dict[str, pd.Series] = {
+        col: base_df[col].astype(str) for col in CATEGORICAL_COLUMNS
+    }
+    for bcol in BOOLEAN_COLUMNS:
+        attr_series[bcol] = train_df[bcol].astype(bool).astype(str)
+    return attr_series
+
+
+def _fairness_metrics_for_mask(
+    y_true: NDArray[np.int64],
+    probs: NDArray[np.float64],
+    preds: NDArray[np.int64],
+    mask: NDArray[np.bool_],
+    *,
+    total_rows: int,
+) -> dict[str, Any]:
+    y_sub = y_true[mask]
+    p_sub = preds[mask]
+    sl = _evaluate_slice(y_sub, probs[mask], p_sub, total_rows=total_rows)
+    c1 = sl["per_class"]["1"]
+    c1_support = int(c1["support"])
+    c1_fn = int(((y_sub == 1) & (p_sub != 1)).sum())
+    fnr_class_1 = round(float(c1_fn / c1_support), 6) if c1_support > 0 else 0.0
+    return {
+        "n_rows": sl["n_rows"],
+        "share_pct": sl["share_pct"],
+        "macro_f1": sl["macro_f1"],
+        "four_class_macro_f1": sl["four_class_macro_f1"],
+        "accuracy": sl["accuracy"],
+        "log_loss": sl["log_loss"],
+        "error_rate_pct": sl["error_rate_pct"],
+        "fpr_class_1": c1["fpr"],
+        "fnr_class_1": fnr_class_1,
+        "class_1_support": c1_support,
+        "class_1_predicted": int(c1["predicted"]),
+        "class_1_f1": c1["f1"],
+    }
+
+
 def compute_identity_subgroup_diagnostics(
     y_true: NDArray[np.int64],
     probs: NDArray[np.float64],
@@ -249,12 +292,7 @@ def compute_identity_subgroup_diagnostics(
     """Evaluate subgroup Macro F1, precision/recall, and FPR across identity attributes."""
     n_total = len(y_true)
     report: dict[str, dict[str, Any]] = {}
-
-    attr_series: dict[str, pd.Series] = {
-        col: base_df[col].astype(str) for col in CATEGORICAL_COLUMNS
-    }
-    for bcol in BOOLEAN_COLUMNS:
-        attr_series[bcol] = train_df[bcol].astype(bool).astype(str)
+    attr_series = _build_identity_attr_series(base_df, train_df)
 
     for attr, series in attr_series.items():
         vals = series.to_numpy()
@@ -280,6 +318,64 @@ def compute_identity_subgroup_diagnostics(
             }
         report[attr] = sub_dict
 
+    return report
+
+
+def compute_identity_fairness_audit(
+    y_true: NDArray[np.int64],
+    probs: NDArray[np.float64],
+    preds: NDArray[np.int64],
+    base_df: pd.DataFrame,
+    train_df: pd.DataFrame,
+    *,
+    min_subgroup_rows: int = 50,
+) -> dict[str, Any]:
+    """Audit subgroup fairness and Class-1 FPR/FNR disparities across identity attributes."""
+    if min_subgroup_rows < 1:
+        raise ValueError(f"min_subgroup_rows must be >= 1, got {min_subgroup_rows}")
+
+    n_total = len(y_true)
+    report: dict[str, dict[str, Any]] = {}
+    attr_series = _build_identity_attr_series(base_df, train_df)
+
+    for attr, series in attr_series.items():
+        vals = series.to_numpy()
+        counts = pd.Series(vals).value_counts()
+        sub_dict: dict[str, Any] = {}
+        ordered = sorted(
+            (
+                (str(name), int(cnt))
+                for name, cnt in counts.items()
+                if int(cnt) >= min_subgroup_rows
+            ),
+            key=lambda kv: (-kv[1], kv[0]),
+        )
+        for subgroup, _cnt in ordered:
+            mask = vals == subgroup
+            sub_dict[subgroup] = _fairness_metrics_for_mask(
+                y_true,
+                probs,
+                preds,
+                mask,
+                total_rows=n_total,
+            )
+        report[attr] = sub_dict
+
+    has_any_id = base_df["any_identity_tag"].to_numpy(dtype=np.float64) > 0.5
+    presence_dict: dict[str, Any] = {}
+    for label, mask in (
+        ("any_identity_tag", has_any_id),
+        ("no_identity_tag", ~has_any_id),
+    ):
+        if int(mask.sum()) >= min_subgroup_rows:
+            presence_dict[label] = _fairness_metrics_for_mask(
+                y_true,
+                probs,
+                preds,
+                mask,
+                total_rows=n_total,
+            )
+    report["identity_presence"] = presence_dict
     return report
 
 
@@ -639,6 +735,13 @@ def run_error_analysis(
         ),
         "regime_diagnostics": compute_regime_diagnostics(y_true, p_probs, p_preds, base_df),
         "identity_subgroups": compute_identity_subgroup_diagnostics(
+            y_true,
+            p_probs,
+            p_preds,
+            base_df,
+            train_df,
+        ),
+        "identity_fairness_audit": compute_identity_fairness_audit(
             y_true,
             p_probs,
             p_preds,
