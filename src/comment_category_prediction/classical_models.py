@@ -142,6 +142,88 @@ class _LinearDesignFold:
     c_te: csr_matrix | None
 
 
+def _fit_linear_transformers(
+    base_train: pd.DataFrame,
+    y_train: NDArray[np.int64],
+    groups_train: NDArray[Any],
+    *,
+    include_char_ngrams: bool,
+    word_ngram_range: tuple[int, int],
+    char_ngram_range: tuple[int, int],
+    word_max_features: int,
+    char_max_features: int,
+    min_df_word: int,
+    min_df_char: int,
+    seed: int,
+) -> tuple[
+    SmoothedOOFTargetEncoder,
+    StandardScaler,
+    OneHotEncoder,
+    TfidfVectorizer,
+    TfidfVectorizer | None,
+    csr_matrix,
+    csr_matrix,
+    csr_matrix,
+    csr_matrix | None,
+]:
+    """Fit OOF target encoder, scaler, OHE, and word/char TF-IDF strictly on training data."""
+    te = SmoothedOOFTargetEncoder(random_state=seed)
+    te_tr = te.fit_transform(base_train, y_train, groups_train)
+
+    num_cols = LINEAR_BOUNDED_NUMERIC_COLUMNS
+    cat_cols = BASE_CATEGORICAL_COLUMNS
+
+    num_raw = np.hstack(
+        [
+            base_train[list(num_cols)].to_numpy(dtype=np.float32),
+            te_tr.to_numpy(dtype=np.float32),
+        ]
+    )
+    scaler = StandardScaler()
+    num_tr_arr = np.clip(scaler.fit_transform(num_raw), -10.0, 10.0).astype(np.float32)
+
+    ohe = OneHotEncoder(handle_unknown="ignore", dtype=np.float32)
+    cat_tr = csr_matrix(ohe.fit_transform(base_train[list(cat_cols)]).tocsr())
+
+    eff_min_df_w = min(min_df_word, max(1, len(base_train) // 50))
+    eff_min_df_c = min(min_df_char, max(1, len(base_train) // 50))
+
+    word_vec = TfidfVectorizer(
+        ngram_range=word_ngram_range,
+        min_df=eff_min_df_w,
+        max_features=word_max_features,
+        sublinear_tf=True,
+        dtype=np.float32,
+        token_pattern=r"(?u)\b\w+\b",
+    )
+    w_tr = csr_matrix(word_vec.fit_transform(base_train["comment_raw"]).tocsr())
+
+    char_vec: TfidfVectorizer | None = None
+    c_tr: csr_matrix | None = None
+    if include_char_ngrams:
+        char_vec = TfidfVectorizer(
+            analyzer="char_wb",
+            ngram_range=char_ngram_range,
+            min_df=eff_min_df_c,
+            max_features=char_max_features,
+            sublinear_tf=True,
+            dtype=np.float32,
+        )
+        c_tr = csr_matrix(char_vec.fit_transform(base_train["comment_raw"]).tocsr())
+
+    return (
+        te,
+        scaler,
+        ohe,
+        word_vec,
+        char_vec,
+        csr_matrix(num_tr_arr),
+        cat_tr,
+        w_tr,
+        c_tr,
+    )
+
+
 def _build_linear_design_fold(
     base_train: pd.DataFrame,
     base_val: pd.DataFrame,
@@ -159,61 +241,43 @@ def _build_linear_design_fold(
     seed: int,
 ) -> _LinearDesignFold:
     """Fit OOF target encoding, scaler, OHE, and word/char TF-IDF strictly on training fold."""
-    te = SmoothedOOFTargetEncoder(random_state=seed)
-    te_tr = te.fit_transform(base_train, y_train, groups_train)
-    te_va = te.transform(base_val)
-    te_te = te.transform(base_test)
+    te, scaler, ohe, word_vec, char_vec, num_tr, cat_tr, w_tr, c_tr = _fit_linear_transformers(
+        base_train,
+        y_train,
+        groups_train,
+        include_char_ngrams=include_char_ngrams,
+        word_ngram_range=word_ngram_range,
+        char_ngram_range=char_ngram_range,
+        word_max_features=word_max_features,
+        char_max_features=char_max_features,
+        min_df_word=min_df_word,
+        min_df_char=min_df_char,
+        seed=seed,
+    )
 
     num_cols = LINEAR_BOUNDED_NUMERIC_COLUMNS
     cat_cols = BASE_CATEGORICAL_COLUMNS
 
-    def _raw_num(df: pd.DataFrame, te_df: pd.DataFrame) -> NDArray[np.float32]:
-        return np.hstack(
+    def _transform_num(df: pd.DataFrame) -> csr_matrix:
+        te_df = te.transform(df)
+        raw = np.hstack(
             [
                 df[list(num_cols)].to_numpy(dtype=np.float32),
                 te_df.to_numpy(dtype=np.float32),
             ]
         )
+        return csr_matrix(np.clip(scaler.transform(raw), -10.0, 10.0).astype(np.float32))
 
-    scaler = StandardScaler()
-    num_tr_arr = np.clip(scaler.fit_transform(_raw_num(base_train, te_tr)), -10.0, 10.0)
-    num_va_arr = np.clip(scaler.transform(_raw_num(base_val, te_va)), -10.0, 10.0)
-    num_te_arr = np.clip(scaler.transform(_raw_num(base_test, te_te)), -10.0, 10.0)
-
-    ohe = OneHotEncoder(handle_unknown="ignore", dtype=np.float32)
-    cat_tr = csr_matrix(ohe.fit_transform(base_train[list(cat_cols)]).tocsr())
+    num_va = _transform_num(base_val)
+    num_te = _transform_num(base_test)
     cat_va = csr_matrix(ohe.transform(base_val[list(cat_cols)]).tocsr())
     cat_te = csr_matrix(ohe.transform(base_test[list(cat_cols)]).tocsr())
-
-    eff_min_df_w = min(min_df_word, max(1, len(base_train) // 50))
-    eff_min_df_c = min(min_df_char, max(1, len(base_train) // 50))
-
-    word_vec = TfidfVectorizer(
-        ngram_range=word_ngram_range,
-        min_df=eff_min_df_w,
-        max_features=word_max_features,
-        sublinear_tf=True,
-        dtype=np.float32,
-        token_pattern=r"(?u)\b\w+\b",
-    )
-    w_tr = csr_matrix(word_vec.fit_transform(base_train["comment_raw"]).tocsr())
     w_va = csr_matrix(word_vec.transform(base_val["comment_raw"]).tocsr())
     w_te = csr_matrix(word_vec.transform(base_test["comment_raw"]).tocsr())
 
-    char_vec: TfidfVectorizer | None = None
-    c_tr: csr_matrix | None = None
     c_va: csr_matrix | None = None
     c_te: csr_matrix | None = None
-    if include_char_ngrams:
-        char_vec = TfidfVectorizer(
-            analyzer="char_wb",
-            ngram_range=char_ngram_range,
-            min_df=eff_min_df_c,
-            max_features=char_max_features,
-            sublinear_tf=True,
-            dtype=np.float32,
-        )
-        c_tr = csr_matrix(char_vec.fit_transform(base_train["comment_raw"]).tocsr())
+    if char_vec is not None:
         c_va = csr_matrix(char_vec.transform(base_val["comment_raw"]).tocsr())
         c_te = csr_matrix(char_vec.transform(base_test["comment_raw"]).tocsr())
 
@@ -225,9 +289,9 @@ def _build_linear_design_fold(
         char_vec=char_vec,
         num_cols=num_cols,
         cat_cols=cat_cols,
-        num_tr=csr_matrix(num_tr_arr.astype(np.float32)),
-        num_va=csr_matrix(num_va_arr.astype(np.float32)),
-        num_te=csr_matrix(num_te_arr.astype(np.float32)),
+        num_tr=num_tr,
+        num_va=num_va,
+        num_te=num_te,
         cat_tr=cat_tr,
         cat_va=cat_va,
         cat_te=cat_te,
@@ -266,6 +330,72 @@ def _make_safe_group_splits(
     return [(tr.astype(np.intp), va.astype(np.intp)) for tr, va in skf.split(dummy_x, y_arr)]
 
 
+def fit_sparse_linear_bundle(
+    base_train: pd.DataFrame,
+    y_train: NDArray[np.int64],
+    groups_train: NDArray[Any],
+    *,
+    include_char_ngrams: bool = True,
+    alpha: float = 0.5,
+    word_max_features: int = 120_000,
+    char_max_features: int = 100_000,
+    word_ngram_range: tuple[int, int] = (1, 3),
+    char_ngram_range: tuple[int, int] = (3, 5),
+    min_df_word: int = 5,
+    min_df_char: int = 20,
+    seed: int = 42,
+) -> tuple[SparseLinearBundle, dict[str, Any]]:
+    """Fit self-contained Sparse Linear (Word + optional char_wb) bundle purely on training data."""
+    t0 = time.perf_counter()
+    te, scaler, ohe, word_vec, char_vec, num_tr, cat_tr, w_tr, c_tr = _fit_linear_transformers(
+        base_train,
+        y_train,
+        groups_train,
+        include_char_ngrams=include_char_ngrams,
+        word_ngram_range=word_ngram_range,
+        char_ngram_range=char_ngram_range,
+        word_max_features=word_max_features,
+        char_max_features=char_max_features,
+        min_df_word=min_df_word,
+        min_df_char=min_df_char,
+        seed=seed,
+    )
+    parts_tr: list[csr_matrix] = [num_tr, cat_tr, w_tr]
+    if c_tr is not None:
+        parts_tr.append(c_tr)
+    x_tr_mat = csr_matrix(hstack(parts_tr).tocsr())
+
+    clf = make_logistic_regression(
+        alpha=alpha,
+        max_iter=300,
+        tol=1e-3,
+        solver="lbfgs",
+        random_state=seed,
+    )
+    clf.fit(x_tr_mat, y_train)
+
+    bundle = SparseLinearBundle(
+        target_encoder=te,
+        scaler=scaler,
+        ohe=ohe,
+        word_vec=word_vec,
+        char_vec=char_vec,
+        classifier=clf,
+        numeric_cols=LINEAR_BOUNDED_NUMERIC_COLUMNS,
+        cat_cols=BASE_CATEGORICAL_COLUMNS,
+    )
+    meta = {
+        "fit_seconds": round(float(time.perf_counter() - t0), 2),
+        "n_features": int(x_tr_mat.shape[1]),
+        "n_iter": [int(x) for x in np.atleast_1d(clf.n_iter_)],
+        "include_char_ngrams": include_char_ngrams,
+        "alpha": alpha,
+        "word_ngram_range": list(word_ngram_range),
+        "char_ngram_range": list(char_ngram_range),
+    }
+    return bundle, meta
+
+
 def train_sparse_linear_fold(
     base_train: pd.DataFrame,
     base_val: pd.DataFrame,
@@ -285,65 +415,23 @@ def train_sparse_linear_fold(
 ) -> tuple[NDArray[np.float64], NDArray[np.float64], SparseLinearBundle, dict[str, Any]]:
     """Train fold-isolated Sparse Linear (Word or Word + char_wb) classifier."""
     t0 = time.perf_counter()
-    design = _build_linear_design_fold(
+    bundle, meta = fit_sparse_linear_bundle(
         base_train,
-        base_val,
-        base_test,
         y_train,
         groups_train,
         include_char_ngrams=include_char_ngrams,
-        word_ngram_range=word_ngram_range,
-        char_ngram_range=char_ngram_range,
+        alpha=alpha,
         word_max_features=word_max_features,
         char_max_features=char_max_features,
+        word_ngram_range=word_ngram_range,
+        char_ngram_range=char_ngram_range,
         min_df_word=min_df_word,
         min_df_char=min_df_char,
         seed=seed,
     )
-
-    parts_tr: list[csr_matrix] = [design.num_tr, design.cat_tr, design.w_tr]
-    parts_va: list[csr_matrix] = [design.num_va, design.cat_va, design.w_va]
-    parts_te: list[csr_matrix] = [design.num_te, design.cat_te, design.w_te]
-    if design.c_tr is not None and design.c_va is not None and design.c_te is not None:
-        parts_tr.append(design.c_tr)
-        parts_va.append(design.c_va)
-        parts_te.append(design.c_te)
-
-    x_tr_mat = csr_matrix(hstack(parts_tr).tocsr())
-    x_va_mat = csr_matrix(hstack(parts_va).tocsr())
-    x_te_mat = csr_matrix(hstack(parts_te).tocsr())
-
-    clf = make_logistic_regression(
-        alpha=alpha,
-        max_iter=300,
-        tol=1e-3,
-        solver="lbfgs",
-        random_state=seed,
-    )
-    clf.fit(x_tr_mat, y_train)
-
-    bundle = SparseLinearBundle(
-        target_encoder=design.target_encoder,
-        scaler=design.scaler,
-        ohe=design.ohe,
-        word_vec=design.word_vec,
-        char_vec=design.char_vec,
-        classifier=clf,
-        numeric_cols=design.num_cols,
-        cat_cols=design.cat_cols,
-    )
-
-    val_probs = np.asarray(clf.predict_proba(x_va_mat), dtype=np.float64)
-    test_probs = np.asarray(clf.predict_proba(x_te_mat), dtype=np.float64)
-    meta = {
-        "fit_seconds": round(float(time.perf_counter() - t0), 2),
-        "n_features": int(x_tr_mat.shape[1]),
-        "n_iter": [int(x) for x in np.atleast_1d(clf.n_iter_)],
-        "include_char_ngrams": include_char_ngrams,
-        "alpha": alpha,
-        "word_ngram_range": list(word_ngram_range),
-        "char_ngram_range": list(char_ngram_range),
-    }
+    val_probs = bundle.predict_proba_from_base(base_val)
+    test_probs = bundle.predict_proba_from_base(base_test)
+    meta["fit_seconds"] = round(float(time.perf_counter() - t0), 2)
     return val_probs, test_probs, bundle, meta
 
 

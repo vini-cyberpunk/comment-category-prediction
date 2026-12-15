@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - refactor/modular-pipeline
+  pull_request:
+    branches:
+      - main
+      - refactor/modular-pipeline
+
+jobs:
+  qa:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v4
+        with:
+          python-version: "3.12"
+          enable-cache: true
+
+      - name: Install locked workspace and serving dependencies (CPU-only)
+        run: uv sync --locked --group dev --extra serving
+
+      - name: Run Ruff lint
+        run: uv run ruff check .
+
+      - name: Run strict Mypy type checks
+        run: uv run mypy src/
+
+      - name: Run offline unit and contract tests
+        run: uv run pytest -q

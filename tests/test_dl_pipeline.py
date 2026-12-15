@@ -10,34 +10,43 @@ from typing import Any
 import numpy as np
 import pandas as pd
 import pytest
-import torch
-import torch.nn as nn
 
 from comment_category_prediction.config import CVConfig, DLPaths, ForensicsPaths
 from comment_category_prediction.cv import build_cv_splits, save_cv_artifacts
-from comment_category_prediction.dl_models import (
-    FoldTabularPreprocessor,
-    MultimodalTextTabularClassifier,
-    build_optimizer_param_groups,
-    compute_multimodal_loss,
-    format_multimodal_text,
-    iter_parameter_lr_map,
-    load_hf_backbone,
-)
-from comment_category_prediction.dl_train import (
-    DistributedEnv,
-    DynamicPaddingCollator,
-    MultimodalCommentDataset,
-    _tokenize_texts,
-    deduplicate_indexed_predictions,
-    enable_backbone_gradient_checkpointing,
-    resolve_precision,
-    run_dl_pipeline,
-    train_dl_fold,
-    truncate_token_ids,
-)
 from comment_category_prediction.features import extract_base_features
 from comment_category_prediction.metrics import validate_probability_matrix
+
+try:
+    import torch
+    import torch.nn as nn
+    import transformers as _transformers  # noqa: F401
+
+    from comment_category_prediction.dl_models import (
+        FoldTabularPreprocessor,
+        MultimodalTextTabularClassifier,
+        build_optimizer_param_groups,
+        compute_multimodal_loss,
+        format_multimodal_text,
+        iter_parameter_lr_map,
+        load_hf_backbone,
+    )
+    from comment_category_prediction.dl_train import (
+        DistributedEnv,
+        DynamicPaddingCollator,
+        MultimodalCommentDataset,
+        _tokenize_texts,
+        deduplicate_indexed_predictions,
+        enable_backbone_gradient_checkpointing,
+        resolve_precision,
+        run_dl_pipeline,
+        train_dl_fold,
+        truncate_token_ids,
+    )
+except ImportError:
+    pytest.skip(
+        "Optional DL dependencies (torch/transformers) not installed.",
+        allow_module_level=True,
+    )
 
 
 class _MockLayerBlock(nn.Module):

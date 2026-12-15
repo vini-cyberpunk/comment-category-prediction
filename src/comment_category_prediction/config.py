@@ -184,3 +184,42 @@ class DLPaths:
             grand_test_path=artifacts_dir / "grand_ensemble_test.npy",
             grand_summary_path=artifacts_dir / "grand_ensemble_summary.json",
         )
+
+
+DEFAULT_SERVING_BUNDLE_REL_PATH: Path = Path("models") / "serving_bundle.joblib"
+SERVING_FEATURE_SCHEMA_VERSION: str = "2.0"
+
+
+@dataclass(frozen=True)
+class ServingPaths:
+    """Resolved workspace paths for exporting and loading the pure-CPU serving bundle."""
+
+    root: Path
+    train_path: Path
+    folds_path: Path
+    manifest_path: Path
+    classical_summary_path: Path
+    classical_stack_summary_path: Path
+    dl_grand_summary_path: Path
+    models_dir: Path
+    bundle_path: Path
+
+    @classmethod
+    def from_root(cls, root: Path | str | None = None) -> ServingPaths:
+        """Construct serving artifact paths relative to repository root."""
+        base = Path(root).resolve() if root is not None else Path.cwd().resolve()
+        fp = ForensicsPaths.from_root(base)
+        cp = ClassicalPaths.from_root(base)
+        dp = DLPaths.from_root(base)
+        models_dir = base / "models"
+        return cls(
+            root=base,
+            train_path=fp.train_path,
+            folds_path=fp.folds_path,
+            manifest_path=fp.manifest_path,
+            classical_summary_path=cp.summary_path,
+            classical_stack_summary_path=cp.stack_summary_path,
+            dl_grand_summary_path=dp.grand_summary_path,
+            models_dir=models_dir,
+            bundle_path=base / DEFAULT_SERVING_BUNDLE_REL_PATH,
+        )
