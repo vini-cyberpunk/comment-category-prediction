@@ -95,6 +95,15 @@ module = [
 ]
 ignore_missing_imports = true
 
+[[tool.mypy.overrides]]
+module = [
+    "comment_category_prediction.dl_models",
+    "comment_category_prediction.dl_train",
+]
+disallow_subclassing_any = false
+warn_return_any = false
+warn_unused_ignores = false
+
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
