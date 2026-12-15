@@ -35,6 +35,8 @@ All cross-validation results are evaluated strictly out-of-fold on the immutable
 | **`grand_ensemble`** | **`0.65 * LogReg(11 L1) + 0.35 * TempBlend(5 Fam.)`** | **`0.8826`** | **`0.8827`** | **`0.1803`** | **`0.88477`** | **`0.87508`** |
 | *11-Model Oracle* | *Theoretical upper bound across 11 L1 models* | *0.9416* | *--* | *--* | *--* | *--* |
 
+*Notes: Target classes (`0-3`) are anonymized Kaggle integers empirically characterized in [TECHNICAL_REPORT.md §2.1](docs/TECHNICAL_REPORT.md#21-class-imbalance--forensic-structure) (Class 0: standard/low-risk `57.7%`; Class 1: identity-associated `8.0%`; Class 2: moderated/flagged `31.5%`; Class 3: severe minority `2.8%`). The `11-Model Oracle` (`0.9416`) is a theoretical OOF upper bound assuming perfect per-row model selection (not a submittable model).*
+
 ---
 
 ## Two-Tier System Architecture
@@ -88,6 +90,7 @@ uv sync --locked --group dev --extra serving
 
 ### 2. Export Pure-CPU Bundle & Run Local Services
 ```bash
+# Place Kaggle comment-category-prediction-challenge CSVs in data/raw/, then export serving bundle:
 # Train SparseLinearBundle on data/raw/train.csv -> models/serving_bundle.joblib
 uv run ccp-export-serving-bundle
 
