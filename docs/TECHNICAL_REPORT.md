@@ -20,11 +20,16 @@ Because deploying four Large Transformers is unsuitable for sub-30 ms CPU modera
 Detailed evidence is documented in [ADR-001](adr/001-validation-and-leakage-contract.md) and reproduced in [Notebook 01](../notebooks/01_data_forensics_and_eda.ipynb).
 
 ### 2.1 Class Imbalance & Forensic Structure
-- **Class Distribution (`198,000` train rows):**
-  - Class 0: `114,173` (`57.66%`)
-  - Class 1 (minority identity-associated): `15,918` (`8.04%`)
-  - Class 2: `62,440` (`31.54%`)
-  - Class 3 (minority severe): `5,469` (`2.76%`)
+- **Anonymized Target Classes & Empirical Characterization (`198,000` train rows):**
+  Kaggle publishes target `label` strictly as anonymized integers (`0, 1, 2, 3`) without official string names. Forensic slicing on `train.csv` ([ADR-001](adr/001-validation-and-leakage-contract.md), [Notebook 01](../notebooks/01_data_forensics_and_eda.ipynb)) empirically characterizes each class:
+
+  | Class | Train Support (Share) | Empirical Regime, Identity & Lexical Evidence (ADR-001) | `grand_ensemble` OOF (P / R / F1) |
+  |---|---:|---|---:|
+  | **Class 0** (Standard / Low-Risk) | `114,173` (`57.66%`) | Dominates low-regime threads: `97.92%` of `if_2 == 4`, `87.90%` of `if_2 == 9`, and `100.00%` of `if_2 >= 500`; drops to `6.77%` at `if_2 == 10`. | `0.9842 / 0.9503 / 0.9670` |
+  | **Class 1** (Identity-Associated Minority) | `15,918` (`8.04%`) | Strongly tied to identity evaluation: `if_1 > 0` in **`82.98%`** of Class 1 rows and explicit non-`"none"` identity/disability tags in **`78.97%`**; concentrated at `if_2 == 10` (`18.76%` slice share) and `50..499` (`13.81%`). | `0.8212 / 0.8550 / 0.8377` |
+  | **Class 2** (Moderated / Flagged Discussion) | `62,440` (`31.54%`) | Dominates elevated moderation regimes: `68.24%` of `if_2 == 10` and `75.22%` of `50 <= if_2 <= 499`, vs. only `1.93%` at `if_2 == 4`. | `0.8964 / 0.9433 / 0.9193` |
+  | **Class 3** (Severe / High-Risk Minority) | `5,469` (`2.76%`) | Rarest class; shorter median comment length (**`24.0` words** vs. `35-42` in Classes 0-2), **`if_2 >= 10` in `96.82%`** of rows, and aggressive/violent rhetoric without elevated identity tags (`11.50%` explicit identity tag rate). | `0.8062 / 0.8069 / 0.8065` |
+
   Under unweighted Macro F1, minority Classes 1 and 3 determine 50% of the overall score despite representing `10.80%` of the corpus.
 - **Structural Missingness:** Null values across `race`, `religion`, and `gender` (`73.45%` train; `73.79%` test) align **100.00%** with `if_1 == 0`, encoding an explicit non-evaluated platform state rather than random corruption.
 - **Sharp Discrete Regimes (`if_1`, `if_2`) & `post_id` Overlap:** Platform moderation counters exhibit step discontinuities rather than smooth curves (`if_2 == 4`: `97.92%` Class 0; `if_2 == 9`: `87.90%` Class 0; `if_2 == 10`: `6.77%` Class 0 / `68.24%` Class 2 / `18.76%` Class 1 / `6.23%` Class 3). Furthermore, `100.00%` of test rows belong to `post_id` threads observed during training (`45` test threads vs `52` train threads, `PSI = 0.001324`).
