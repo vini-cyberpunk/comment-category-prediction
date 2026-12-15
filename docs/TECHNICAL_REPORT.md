@@ -1,6 +1,6 @@
 # Technical Report: Comment Category Prediction
 
-- **Repository:** `comment-category-prediction` (branch `refactor/modular-pipeline`)
+- **Repository:** `comment-category-prediction` (branch `main`)
 - **Task:** 4-class imbalanced moderation classification optimized for **Macro F1**
 - **Dataset:** `198,000` labeled training comments (`102,000` unlabeled test comments)
 - **Primary Architecture:** Two-tier system pairing an offline **Grand Multimodal Ensemble (`0.8826` 5-fold CV / `0.88477` Public LB / `0.87508` Private LB)** with a pure-CPU online serving tier (**`22.38 ms` p50 / `23.86 ms` p95** single-comment latency) with fairness-aware human-review routing.

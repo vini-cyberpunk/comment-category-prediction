@@ -94,8 +94,8 @@ VERIFIED_PROGRESSION_SUMMARY: dict[str, Any] = {
             "stage": "ultrabert_150m_mm",
             "cv_macro_f1_raw": 0.869228,
             "cv_macro_f1_active": 0.869228,
-            "public_lb": None,
-            "private_lb": None,
+            "public_lb": 0.87912,
+            "private_lb": 0.86853,
         },
         {
             "stage": "large_dl_trio (UltraBERT-380M / RoBERTa-L / DeBERTa-v3-L)",
