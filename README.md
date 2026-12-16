@@ -1,6 +1,8 @@
 # Comment Category Prediction
 
-End-to-end multimodal NLP and tabular classification system built on the Kaggle Comment Category Prediction Challenge (`198,000` labeled comments, 4 heavily imbalanced moderation classes evaluated on **Macro F1**). The repository pairs a leak-free **11-model Multimodal Ensemble (`0.8826` 5-fold CV / `0.88477` Public LB / `0.87508` Private LB)** for offline scoring with an exported **`11.69 MB` pure-CPU FastAPI + Streamlit service (`22.38 ms` p50 / `23.86 ms` p95)** featuring automated fairness-aware human-review routing.
+End-to-end multimodal NLP and tabular classification system for 4-class moderation classification (`198,000` labeled comments, heavily imbalanced classes evaluated on **Macro F1**). The repository pairs a leak-free **11-model Multimodal Ensemble (`0.8826` 5-fold CV / `0.88477` Public LB / `0.87508` Private LB)** for offline scoring with an exported **`11.69 MB` pure-CPU FastAPI + Streamlit service (`22.38 ms` p50 / `23.86 ms` p95)** featuring automated fairness-aware human-review routing.
+
+*Dataset note:* The underlying dataset originated from the private *Comment Category Prediction Challenge* (IITM Kaggle InClass) and was independently engineered and upgraded afterward.
 
 ---
 
